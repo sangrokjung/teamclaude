@@ -3,6 +3,26 @@ import Foundation
 // 본체 대시보드 값(FleetMonitor.swift)을 화면 문구로 바꾼다. 그리기는 FleetMonitorView.swift가 한다.
 // 상태는 색만으로 나누지 않는다: 정상이 아닌 줄에는 언제나 글자(기록 없음·갱신 지연·연결 안 됨 등)가 붙는다.
 
+/// Double → Int. NaN·무한대·범위 밖 값은 범위 끝으로 묶는다(Int 변환은 범위 밖이면 프로세스가 죽는다).
+func fleetClampedInt(_ value: Double, _ range: ClosedRange<Int>) -> Int {
+    guard value.isFinite else { return value == .infinity ? range.upperBound : range.lowerBound }
+    let rounded = value.rounded()
+    if rounded <= Double(range.lowerBound) { return range.lowerBound }
+    if rounded >= Double(range.upperBound) { return range.upperBound }
+    return Int(rounded)
+}
+
+/// 지난 초(0 이상, 100년 상한).
+func fleetSecondsSince(_ date: Date, now: Date) -> Int {
+    fleetClampedInt(now.timeIntervalSince(date), 0...3_153_600_000)
+}
+
+/// 사용 비율 0~100(크기가 0이면 0).
+func fleetPercent(used: Int, size: Int) -> Int {
+    guard size > 0 else { return 0 }
+    return fleetClampedInt(Double(used) / Double(size) * 100, 0...100)
+}
+
 /// 1.2K·340K·12.3M·1.4B. 100 미만은 소수 한 자리(".0"은 뗀다).
 func fleetCompactCount(_ value: Int) -> String {
     let units: [(Double, String)] = [(1_000_000_000_000, "T"), (1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")]
@@ -54,13 +74,13 @@ private let fleetClockFormatter: DateFormatter = {
 }()
 
 private func fleetAgo(_ date: Date, now: Date) -> String {
-    L10n.ago(L10n.duration(seconds: max(0, Int(now.timeIntervalSince(date)))))
+    L10n.ago(L10n.duration(seconds: fleetSecondsSince(date, now: now)))
 }
 
 /// 남은 분 → "약 15시간"·"약 45분". 2시간 이상은 시간 단위로 반올림한다.
 func fleetApproxMinutes(_ minutes: Double) -> String {
-    let rounded = minutes >= 120 ? Int((minutes / 60).rounded()) * 3600 : Int(minutes.rounded()) * 60
-    return L10n.fleetApprox(L10n.duration(seconds: max(60, rounded)))
+    let seconds = minutes >= 120 ? fleetClampedInt(minutes / 60, 0...1_000_000) * 3600 : fleetClampedInt(minutes, 0...1_000_000) * 60
+    return L10n.fleetApprox(L10n.duration(seconds: max(60, seconds)))
 }
 
 func fleetFailureReason(_ failure: FleetFetchFailure, nas: Bool) -> String {
@@ -126,7 +146,7 @@ func fleetToolsNotice(_ state: FleetMonitorState, now: Date) -> FleetNotice? {
     guard let failure = state.toolsFailure else { return nil }
     var parts = [L10n.fleetDisconnected, fleetFailureReason(failure, nas: false)]
     if state.tools != nil, let okAt = state.toolsOkAt {
-        parts.append(L10n.fleetValueAge(L10n.duration(seconds: max(0, Int(now.timeIntervalSince(okAt))))))
+        parts.append(L10n.fleetValueAge(L10n.duration(seconds: fleetSecondsSince(okAt, now: now))))
     }
     return FleetNotice(text: parts.joined(separator: " · "), tone: .wait)
 }
@@ -136,7 +156,12 @@ func fleetToolsSummary(_ state: FleetMonitorState) -> String {
     guard let tools = state.tools else {
         return state.checkedAt == nil ? StatusVocabulary.checking : L10n.fleetDisconnectedShort
     }
-    let total = L10n.fleetTodayTotal(fleetCompactCount(tools.reduce(0) { $0 + $1.total }))
+    // 각 칸은 파서가 1e15 미만으로 묶었다. 그래도 더하기가 넘치지 않게 포화 합으로 센다.
+    let sum = tools.reduce(0) { total, tool in
+        let (added, overflow) = total.addingReportingOverflow(tool.total)
+        return overflow ? Int.max : added
+    }
+    let total = L10n.fleetTodayTotal(fleetCompactCount(sum))
     return state.toolsFailure == nil ? total : "\(total) · \(L10n.fleetDisconnectedShort)"
 }
 
@@ -156,7 +181,7 @@ struct NasPresentation: Equatable {
     var dimmed: Bool
 }
 
-private func nasTemp(_ value: Double) -> String { L10n.fleetTemp(Int(value.rounded())) }
+private func nasTemp(_ value: Double) -> String { L10n.fleetTemp(fleetClampedInt(value, -273...1000)) }
 
 private func nasSmartText(_ smart: NasSmart) -> String {
     if smart.available {
@@ -191,7 +216,7 @@ private func nasRaidDetail(_ raid: NasRaid) -> String {
     case .rebuilding:
         parts.append(L10n.nasDetailRebuilding(raid.progressPercent.map { String(format: "%.1f%%", $0) } ?? StatusVocabulary.none))
         if let eta = raid.etaMinutes { parts.append(fleetApproxMinutes(eta)) }
-        if let speed = raid.speedKBs { parts.append("\(Int((Double(speed) / 1024).rounded()))MB/s") }
+        if let speed = raid.speedKBs { parts.append("\(fleetClampedInt(Double(speed) / 1024, 0...Int.max / 2))MB/s") }
     case .degraded: parts.append(L10n.nasDetailDegraded)
     case .ok: parts.append(L10n.nasOk)
     }
@@ -231,7 +256,7 @@ func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
         var word = L10n.nasUnreachable
         var tone = PanelTone.error
         if state.nasFailure != nil, let okAt = state.nasOkAt {
-            word = "\(L10n.fleetDisconnectedShort) · \(L10n.fleetValueAge(L10n.duration(seconds: max(0, Int(now.timeIntervalSince(okAt))))))"
+            word = "\(L10n.fleetDisconnectedShort) · \(L10n.fleetValueAge(L10n.duration(seconds: fleetSecondsSince(okAt, now: now))))"
             tone = .wait
         }
         return NasPresentation(summary: summary, word: word, tone: tone, note: collected ?? "", details: [], dimmed: state.nasFailure != nil)
@@ -250,14 +275,14 @@ func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
     let word: String
     let tone: PanelTone
     if state.nasFailure != nil, let okAt = state.nasOkAt {
-        word = "\(L10n.fleetDisconnectedShort) · \(L10n.fleetValueAge(L10n.duration(seconds: max(0, Int(now.timeIntervalSince(okAt))))))"
+        word = "\(L10n.fleetDisconnectedShort) · \(L10n.fleetValueAge(L10n.duration(seconds: fleetSecondsSince(okAt, now: now))))"
         tone = .wait
     } else if nas.raid.contains(where: { $0.state == .degraded }) {
         word = L10n.nasDegraded; tone = .error
     } else if devices.contains(where: { $0.smart.available && $0.smart.health == "failed" }) {
         word = L10n.nasSmartFailed; tone = .error
     } else if nas.stale {
-        let minutes = nas.collectedAt.map { L10n.duration(seconds: max(0, Int(now.timeIntervalSince($0)))) }
+        let minutes = nas.collectedAt.map { L10n.duration(seconds: fleetSecondsSince($0, now: now)) }
         word = minutes.map(L10n.nasStale) ?? L10n.fleetToolStale; tone = .wait
     } else if nas.raid.contains(where: { $0.state == .rebuilding }) {
         word = L10n.nasRebuilding; tone = .wait
@@ -273,7 +298,7 @@ func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
     details += nas.ssd.map { nasDeviceDetail($0, hdd: false) }
     details += nas.disks.map { nasDeviceDetail($0, hdd: true) }
     details += nas.volumes.map { volume in
-        let percent = Int((Double(volume.usedBytes) / Double(volume.sizeBytes) * 100).rounded())
+        let percent = fleetPercent(used: volume.usedBytes, size: volume.sizeBytes)
         return "\(volume.mount) · \(fleetBytesPair(used: volume.usedBytes, size: volume.sizeBytes)) (\(percent)%)"
     }
     var footer: [String] = []

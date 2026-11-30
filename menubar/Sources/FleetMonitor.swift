@@ -314,7 +314,7 @@ enum FleetMonitorParse {
 
     private static func partition(_ row: [String: Any]) -> NasPartition? {
         guard let mount = row["mount"] as? String, !mount.isEmpty,
-              let size = count(row["size_bytes"]), let used = count(row["used_bytes"]) else { return nil }
+              let size = count(row["size_bytes"]), let used = count(row["used_bytes"]), used <= size else { return nil }
         return NasPartition(mount: mount, sizeBytes: size, usedBytes: used)
     }
 
@@ -332,7 +332,7 @@ enum FleetMonitorParse {
 
     private static func volume(_ row: [String: Any]) -> NasVolume? {
         guard let mount = row["mount"] as? String, !mount.isEmpty,
-              let size = count(row["size_bytes"]), size > 0, let used = count(row["used_bytes"]) else { return nil }
+              let size = count(row["size_bytes"]), size > 0, let used = count(row["used_bytes"]), used <= size else { return nil }
         return NasVolume(mount: mount, sizeBytes: size, usedBytes: used)
     }
 }

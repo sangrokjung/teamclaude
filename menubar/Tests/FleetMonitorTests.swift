@@ -49,6 +49,7 @@ struct FleetMonitorTests {
         nasText()
         stateKeepsLastGood()
         englishText()
+        safeConversions()
         client()
         print("FleetMonitorTests OK")
     }
@@ -238,6 +239,52 @@ struct FleetMonitorTests {
         state.apply(tools: FleetMonitorParse.tools(tokensJSON()), nas: FleetMonitorParse.nas(nasJSON()), now: later)
         precondition(state.toolsFailure == nil && state.nasFailure == nil && fleetToolsNotice(state, now: later) == nil)
         print("✓ stateKeepsLastGood")
+    }
+
+    // MARK: 7a. Double → Int 변환이 범위 밖·NaN·무한대에서 죽지 않는다(보안 검토 2026-11-30).
+    static func safeConversions() {
+        precondition(fleetClampedInt(.nan, 0...100) == 0)
+        precondition(fleetClampedInt(.infinity, 0...100) == 100)
+        precondition(fleetClampedInt(-.infinity, 0...100) == 0)
+        precondition(fleetClampedInt(1e300, 0...Int.max) == Int.max)
+        precondition(fleetClampedInt(-1e300, Int.min...0) == Int.min)
+        precondition(fleetClampedInt(42.6, 0...100) == 43)
+        precondition(fleetPercent(used: 5, size: 0) == 0)
+        precondition(fleetPercent(used: 50, size: 10) == 100)
+        precondition(fleetPercent(used: 1, size: 3) == 33)
+        precondition(fleetSecondsSince(.distantPast, now: now) == 3_153_600_000)
+        precondition(fleetSecondsSince(now.addingTimeInterval(60), now: now) == 0, "future stamps count as 0")
+        // 파서: 크기 0·사용량이 크기를 넘는 볼륨·파티션은 전체를 거부한다(raid의 up <= total과 같은 규칙).
+        func nasWithVolume(_ volume: String, partition: String = #"{"mount":"/rootfs","size_bytes":10,"used_bytes":4}"#) -> Data {
+            Data("""
+            {"schema":1,"generated_at":\(nowSeconds),"collected_at":\(nowSeconds),"stale":false,"reachable":true,"error":null,
+             "ssd":[{"name":"nvme0n1","model":"m","size_bytes":10,"temp_c":40,"partitions":[\(partition)]}],
+             "disks":[],"raid":[],"volumes":[\(volume)]}
+            """.utf8)
+        }
+        precondition((try? FleetMonitorParse.nas(nasWithVolume(#"{"mount":"/volume1","size_bytes":10,"used_bytes":4}"#)).get()) != nil)
+        precondition(FleetMonitorParse.nas(nasWithVolume(#"{"mount":"/volume1","size_bytes":0,"used_bytes":0}"#)) == .failure(.corrupt))
+        precondition(FleetMonitorParse.nas(nasWithVolume(#"{"mount":"/volume1","size_bytes":10,"used_bytes":11}"#)) == .failure(.corrupt))
+        precondition(FleetMonitorParse.nas(nasWithVolume(#"{"mount":"/volume1","size_bytes":10,"used_bytes":4}"#,
+                                                         partition: #"{"mount":"/rootfs","size_bytes":10,"used_bytes":11}"#)) == .failure(.corrupt))
+        // 표시: 파서를 거치지 않은 이상한 값도 화면 문구를 만들 때 죽지 않는다.
+        var weird = FleetMonitorState()
+        let nas = NasStatus(generatedAt: now, collectedAt: .distantPast, stale: true, reachable: true, error: nil, uptimeSeconds: Int.max,
+                            ssd: [NasDevice(name: "nvme0n1", model: "", sizeBytes: Int.max, tempC: .nan, state: nil, rotational: nil,
+                                            partitions: [], smart: .unknown)],
+                            disks: [],
+                            raid: [NasRaid(name: "md1", level: "raid1", membersTotal: 2, membersUp: 1, state: .rebuilding,
+                                           progressPercent: .infinity, etaMinutes: .infinity, speedKBs: Int.max)],
+                            volumes: [NasVolume(mount: "/volume1", sizeBytes: 0, usedBytes: Int.max)])
+        weird.apply(tools: .success([FleetToolUsage(tool: .claude, input: Int.max, output: Int.max, cacheRead: 0, cacheCreate: 0, reasoning: nil,
+                                                    total: Int.max, calls: 0, lastUsed: .distantPast, state: .ok, lastOkAt: nil),
+                                     FleetToolUsage(tool: .codex, input: 0, output: 0, cacheRead: 0, cacheCreate: 0, reasoning: nil,
+                                                    total: Int.max, calls: 0, lastUsed: .distantFuture, state: .ok, lastOkAt: nil)]),
+                    nas: .success(nas), now: now)
+        let text = nasPresentation(weird, now: now)
+        precondition(text.details.joined().contains("(0%)"), text.details.joined(separator: "\n"))
+        precondition(!fleetToolRows(weird, now: now).isEmpty && !fleetToolsSummary(weird).isEmpty)
+        print("✓ safeConversions")
     }
 
     // MARK: 7. 영어 문구에 한글이 없다.
