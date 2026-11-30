@@ -4,9 +4,10 @@ import Foundation
 // ~/.config/cc-menubar/remote-screens.json에서 읽는다:
 //   {"screens":[{"name":"worker1","url":"vnc://alpha@100.64.0.10"}]}
 // 비밀번호는 넣지 않는다(화면 공유 앱이 키체인에 저장한 값을 쓴다). 비밀번호가 든 주소는 항목째 버린다.
-// 열 수 있는 주소는 vnc:// 이면서 호스트가 Tailscale 대역(100.64.0.0/10) IPv4인 것뿐이다.
-// 같은 와이파이 주소·호스트 이름은 받지 않는다(관제 표면은 Tailscale로만 연다).
-// 파일이 없거나 깨졌거나 맞는 항목이 없으면 버튼을 숨긴다.
+// 주소 형식은 vnc:// 이면서 호스트가 Tailscale 대역(100.64.0.0/10) IPv4인 것만 받는다(같은 와이파이 주소·호스트 이름 거부).
+// 이 검사는 주소 형식 제한이다. 실제로 Tailscale 경로로 나가는지는 보지 않는다(워커 방화벽이 대역 밖을 막는다).
+// 동작 목록에는 '원격 화면 전체 열기' 한 줄만 더한다. 머신별 줄은 작은 패널에서 목록이 넘쳐 기존 동작을 가린다.
+// 파일이 없거나 깨졌거나 64 KiB를 넘거나 맞는 항목이 없으면 버튼을 숨긴다.
 
 struct RemoteScreen: Equatable {
     let name: String
@@ -16,20 +17,31 @@ struct RemoteScreen: Equatable {
 enum RemoteScreens {
     static let maxScreens = 8
     static let maxNameLength = 20
+    static let maxFileBytes = 64 * 1024
 
     static func defaultPath(home: String = NSHomeDirectory()) -> String {
         (home as NSString).appendingPathComponent(".config/cc-menubar/remote-screens.json")
     }
 
     static func load(path: String = defaultPath()) -> [RemoteScreen] {
-        guard let data = FileManager.default.contents(atPath: path) else { return [] }
+        guard let handle = FileHandle(forReadingAtPath: path) else { return [] }
+        defer { try? handle.close() }
+        // 상한보다 1바이트 더 읽어 넘침을 가린다. 큰 파일을 통째로 읽지 않는다.
+        guard let data = try? handle.read(upToCount: maxFileBytes + 1), data.count <= maxFileBytes else { return [] }
         return parse(data)
     }
 
     static func parse(_ data: Data) -> [RemoteScreen] {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        guard data.count <= maxFileBytes,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let items = root["screens"] as? [Any] else { return [] }
-        return Array(items.compactMap(screen).prefix(maxScreens))
+        var screens: [RemoteScreen] = []
+        for item in items {
+            guard let parsed = screen(item) else { continue }
+            screens.append(parsed)
+            if screens.count == maxScreens { break }
+        }
+        return screens
     }
 
     /// 100.64.0.0/10 안의 점 네 개짜리 IPv4만 참이다. 앞자리 0 붙은 표기(010)는 거부한다.
@@ -76,21 +88,14 @@ enum RemoteScreens {
     }
 }
 
-/// 하단 동작 목록(앱 묶음)에 넣을 원격 화면 항목. 화면이 있으면 '전체 열기' 하나와 머신별 항목을 낸다.
+/// 하단 동작 목록(앱 묶음)에 넣을 원격 화면 항목. 화면이 있으면 '전체 열기' 한 줄만 낸다.
 /// open은 호스트가 NSWorkspace.shared.open과 메뉴 닫기를 묶어 넘긴다.
 func remoteScreenActions(_ screens: [RemoteScreen], open: @escaping ([URL]) -> Void) -> [DashboardAction] {
     guard !screens.isEmpty else { return [] }
-    var actions = [
+    return [
         DashboardAction(id: "remote-all", group: .app, title: L10n.remoteScreensAll, detail: L10n.remoteScreensAllDetail(screens.count)) {
             open(screens.map(\.url))
             return nil
         },
     ]
-    actions += screens.enumerated().map { index, screen in
-        DashboardAction(id: "remote-\(index)", group: .app, title: L10n.remoteScreen(screen.name), detail: L10n.remoteScreenDetail) {
-            open([screen.url])
-            return nil
-        }
-    }
-    return actions
 }

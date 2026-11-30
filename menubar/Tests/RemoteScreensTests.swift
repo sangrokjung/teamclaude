@@ -60,18 +60,37 @@ struct RemoteScreensTests {
         precondition(capped.count == RemoteScreens.maxScreens)
         precondition(capped[0].name.count == RemoteScreens.maxNameLength && capped[0].name.hasSuffix("…"), capped[0].name)
 
-        // 6. 동작 목록 — 비면 없음, 있으면 전체 열기 + 머신별. 누르면 해당 주소만 넘긴다.
+        runActionChecks(ok)
+        runSizeCapChecks()
+        print("RemoteScreensTests OK")
+    }
+
+    // 6. 동작 목록 — 비면 없음, 있으면 '전체 열기' 한 줄(머신 수와 무관). 누르면 주소를 순서대로 넘긴다.
+    static func runActionChecks(_ ok: [RemoteScreen]) {
         precondition(remoteScreenActions([]) { _ in }.isEmpty)
         var opened: [[URL]] = []
-        let actions = remoteScreenActions(Array(ok.prefix(2))) { opened.append($0) }
-        precondition(actions.map(\.id) == ["remote-all", "remote-0", "remote-1"], "\(actions.map(\.id))")
-        precondition(actions.allSatisfy { $0.group == .app && $0.closesMenu })
-        precondition(actions[0].title == "원격 화면 전체 열기" && actions[0].detail == "워커 2대 화면 공유", actions[0].detail)
-        precondition(actions[2].title == "원격 화면 · worker2")
+        let actions = remoteScreenActions(ok) { opened.append($0) }
+        precondition(actions.map(\.id) == ["remote-all"], "one row only: \(actions.map(\.id))")
+        precondition(actions[0].group == .app && actions[0].closesMenu)
+        precondition(actions[0].title == "원격 화면 전체 열기" && actions[0].detail == "워커 3대 화면 공유", actions[0].detail)
         _ = actions[0].run()
-        _ = actions[2].run()
-        precondition(opened.count == 2 && opened[0].count == 2 && opened[1] == [ok[1].url])
+        precondition(opened == [ok.map(\.url)], "\(opened)")
+        let eight = (0..<8).map { RemoteScreen(name: "m\($0)", url: URL(string: "vnc://100.64.0.\($0 + 1)")!) }
+        precondition(remoteScreenActions(eight) { _ in }.count == 1, "row count must not grow with machines")
+    }
 
-        print("RemoteScreensTests OK")
+    // 7. 64 KiB를 넘는 파일은 읽지 않는다(버튼 숨김).
+    static func runSizeCapChecks() {
+        let pad = String(repeating: " ", count: RemoteScreens.maxFileBytes)
+        let big = "{\"screens\":[{\"name\":\"a\",\"url\":\"vnc://100.64.0.1\"}]}" + pad
+        precondition(parse(big).isEmpty, "oversized data is ignored")
+        let path = NSTemporaryDirectory() + "remote-screens-big-\(UUID().uuidString).json"
+        FileManager.default.createFile(atPath: path, contents: Data(big.utf8))
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        precondition(RemoteScreens.load(path: path).isEmpty, "oversized file is ignored")
+        let smallPath = NSTemporaryDirectory() + "remote-screens-ok-\(UUID().uuidString).json"
+        FileManager.default.createFile(atPath: smallPath, contents: Data("{\"screens\":[{\"name\":\"a\",\"url\":\"vnc://100.64.0.1\"}]}".utf8))
+        defer { try? FileManager.default.removeItem(atPath: smallPath) }
+        precondition(RemoteScreens.load(path: smallPath).count == 1, "normal file loads")
     }
 }
