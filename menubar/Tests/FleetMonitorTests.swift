@@ -54,6 +54,8 @@ struct FleetMonitorTests {
         reviewRound1()
         fixtureAndPoller()
         reviewRound2()
+        reviewRound3Freshness()
+        reviewRound3Observation()
         client()
         print("FleetMonitorTests OK")
     }
@@ -549,6 +551,69 @@ struct FleetMonitorTests {
             preconditionFailure("a cached body must be an object too")
         }
         print("✓ reviewRound2")
+    }
+
+    // MARK: 7f. PR #112 검토 3차 I1 — 신선도는 도달 여부로 나누기 전에 한 번 판정한다(서버 stale 또는 수집 600초 초과).
+    static func reviewRound3Freshness() {
+        func shown(_ body: String) -> NasPresentation {
+            var state = FleetMonitorState()
+            state.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(Data(body.utf8)), now: now)
+            return nasPresentation(state, now: now)
+        }
+        // 보고서 재현 본문 그대로: 수집 시각 없이 서버가 stale이라고 한 장애 기록 → 나이를 추측하지 않고 "오래된 장애 기록".
+        let flagged = shown(#"{"schema":1,"reachable":false,"stale":true,"error":"ssh_timeout"}"#)
+        precondition(flagged.word == "나스 연결 안 됨 · 오래된 장애 기록" && flagged.dimmed && flagged.tone == .error, "\(flagged)")
+        precondition(!flagged.word.contains("수신 기준"))
+        // 서버 stale + 수집 시각 있음(2분 전이어도 서버 신호가 이긴다) → 수집 기준 나이.
+        let flaggedWithStamp = shown("""
+        {"schema":1,"reachable":false,"stale":true,"error":"ssh_timeout","collected_at":\(nowSeconds - 120)}
+        """)
+        precondition(flaggedWithStamp.word == "나스 연결 안 됨 · 2분 전 기록" && flaggedWithStamp.dimmed, flaggedWithStamp.word)
+        // 서버 신호 없이 수집 600초 초과도 묵은 장애 기록.
+        let oldByAge = shown("""
+        {"schema":1,"reachable":false,"error":"ssh_timeout","collected_at":\(nowSeconds - 601)}
+        """)
+        precondition(oldByAge.word == "나스 연결 안 됨 · 10분 전 기록" && oldByAge.dimmed, oldByAge.word)
+        // 둘 다 아니면 지금의 장애.
+        let current = shown("""
+        {"schema":1,"reachable":false,"error":"ssh_timeout","collected_at":\(nowSeconds - 600)}
+        """)
+        precondition(current.word == "나스 연결 안 됨" && !current.dimmed, current.word)
+        let currentNoStamp = shown(#"{"schema":1,"reachable":false,"error":"ssh_timeout"}"#)
+        precondition(currentNoStamp.word == "나스 연결 안 됨" && !currentNoStamp.dimmed, currentNoStamp.word)
+        // 도달한 응답도 같은 판정: 서버 stale + 수집 시각 2분 전 → 묵은 값(흐리게, 정상 색 아님).
+        let reachableFlagged = shown("""
+        {"schema":1,"reachable":true,"stale":true,"collected_at":\(nowSeconds - 120),"ssd":[{"name":"nvme0n1","temp_c":40}]}
+        """)
+        precondition(reachableFlagged.word == "갱신 지연 · 2분 전 값" && reachableFlagged.dimmed && reachableFlagged.tone == .wait,
+                     reachableFlagged.word)
+        print("✓ reviewRound3Freshness")
+    }
+
+    // MARK: 7g. PR #112 검토 3차 M1 — smart.available 자체와 빈 state는 건강 관측값이 아니다.
+    static func reviewRound3Observation() {
+        for disk in [#"{"name":"sda","smart":{"available":true}}"#, #"{"name":"sda","state":""}"#,
+                     #"{"name":"sda","state":"","smart":{"available":true,"health":null}}"#] {
+            var state = FleetMonitorState()
+            state.apply(tools: .failure(.timeout),
+                        nas: FleetMonitorParse.nas(Data(#"{"schema":1,"reachable":true,"disks":[\#(disk)]}"#.utf8)), now: now)
+            let text = nasPresentation(state, now: now)
+            precondition(text.summary == "나스 상태 모름" && text.word == "상태 모름" && text.tone == .off, "\(disk): \(text)")
+            precondition(text.details.allSatisfy { !$0.contains("SMART 정상") }, "\(text.details)")
+        }
+        var smartOnly = FleetMonitorState()
+        smartOnly.apply(tools: .failure(.timeout),
+                        nas: FleetMonitorParse.nas(Data(#"{"schema":1,"reachable":true,"disks":[{"name":"sda","smart":{"available":true}}]}"#.utf8)),
+                        now: now)
+        precondition(nasPresentation(smartOnly, now: now).details.joined().contains("SMART 모름"),
+                     "\(nasPresentation(smartOnly, now: now).details)")
+        // 건강 값이 있으면 관측이다.
+        var passed = FleetMonitorState()
+        passed.apply(tools: .failure(.timeout),
+                     nas: FleetMonitorParse.nas(Data(#"{"schema":1,"reachable":true,"disks":[{"name":"sda","smart":{"available":true,"health":"passed"}}]}"#.utf8)),
+                     now: now)
+        precondition(nasPresentation(passed, now: now).word == "정상", nasPresentation(passed, now: now).word)
+        print("✓ reviewRound3Observation")
     }
 
     static func spin(_ done: () -> Bool) {
