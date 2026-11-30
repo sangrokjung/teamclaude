@@ -3099,6 +3099,8 @@ final class StatusMenuDashboardView: NSView {
     private var codexView: CodexStatusView?
     private var higgsfieldView: HiggsfieldCreditsView?
     private var cliLanesView: CliQuotaLanesView?
+    private var fleetToolsView: FleetToolsView?
+    private var nasView: NasStatusView?
     private var burnView: SubscriptionBurnView?
     private var usageView: UsageDashboardView?
     private var modelView: ModelUsageTabView?
@@ -3108,6 +3110,17 @@ final class StatusMenuDashboardView: NSView {
     var cliTable: CliFleetTable? {
         didSet { if cliTable != oldValue { cliLanesView?.table = cliTable } }
     }
+    /// CLI 탭 "도구별 토큰"·"나스 저장장치"(본체 대시보드 값). nil이면 설정이 없어 두 섹션을 숨긴다.
+    /// 높이가 바뀌면 다음 updateContent가 구조 재구성을 탄다(cliTable과 같은 규칙).
+    var fleetMonitor: FleetMonitorState? {
+        didSet {
+            guard fleetMonitor != oldValue else { return }
+            fleetToolsView?.state = fleetMonitor
+            nasView?.state = fleetMonitor
+        }
+    }
+    /// 나스 세부를 펼쳤는가. 구조 재구성(configure)을 지나도 유지한다.
+    private(set) var nasExpanded = false
     /// 하단 막대 링크 버튼(links.json). 비면 버튼을 숨긴다.
     var links: [DashboardLink] = [] {
         didSet { footer.links = links }
@@ -3140,6 +3153,8 @@ final class StatusMenuDashboardView: NSView {
     private var subscriptionNoticeTimer: Timer?
     private var renderedHiggsfieldHeight: CGFloat = 0
     private var renderedCliHeight: CGFloat = 0
+    private var renderedFleetToolsHeight: CGFloat = 0
+    private var renderedNasHeight: CGFloat = 0
     private var renderedTeamHeight: CGFloat = 0
     /// 표가 행 높이 변화를 알리면 호출된다. 소유자(AppDelegate)가 갱신을 예약해 updateContent → 재구성으로 이어진다.
     var onTeamRowsChange: (() -> Void)?
@@ -3352,13 +3367,17 @@ final class StatusMenuDashboardView: NSView {
                               higgsfield: HiggsfieldCreditsData?, burnModel: SubscriptionBurnModel, notices: DashboardToolNotices,
                               summaries: [String: String], modelUsage: ModelUsageReport? = nil,
                               modelSelection: ModelUsageSelection = ModelUsageSelection(),
-                              cliTable: CliFleetTable? = nil) -> [DashboardTab: [(id: String, title: String, summary: String, height: CGFloat)]] {
+                              cliTable: CliFleetTable? = nil, fleetMonitor: FleetMonitorState? = nil,
+                              nasExpanded: Bool = false) -> [DashboardTab: [(id: String, title: String, summary: String, height: CGFloat)]] {
         [
             .claude: [(id: "claude", title: L10n.sectionClaude, summary: summaries["claude"] ?? "", height: bodyHeight("claude", teamContentHeight(teamClaude), notices))],
             .codex: [(id: "codex", title: L10n.sectionCodex, summary: summaries["codex"] ?? "", height: bodyHeight("codex", codexHeight(codex, teamCodex: teamCodex), notices))],
             .burn: [(id: "burn", title: L10n.sectionBurn, summary: summaries["burn"] ?? "", height: SubscriptionBurnView.preferredHeight(burnModel)),
                     (id: "usage", title: L10n.sectionUsage, summary: summaries["usage"] ?? "", height: bodyHeight("usage", UsageDashboardView.preferredHeight(for: usage), notices))],
             .cli: [(id: "cli", title: L10n.sectionCli, summary: summaries["cli"] ?? "", height: cliHeight(cliTable)),
+                   // 본체 대시보드 값. 설정 파일이 없으면 높이 0이라 섹션이 그려지지 않는다.
+                   (id: "tools", title: L10n.sectionFleetTools, summary: summaries["tools"] ?? "", height: FleetToolsView.preferredHeight(fleetMonitor)),
+                   (id: "nas", title: L10n.sectionNas, summary: summaries["nas"] ?? "", height: NasStatusView.preferredHeight(fleetMonitor, expanded: nasExpanded)),
                    (id: "higgsfield", title: "Higgsfield", summary: summaries["higgsfield"] ?? "", height: bodyHeight("higgsfield", HiggsfieldCreditsView.preferredHeight(for: higgsfield), notices)),
                    (id: "vocabulary", title: L10n.sectionVocabulary, summary: "", height: EmptyValueVocabularyView.preferredHeight)],
             // 모델 탭은 수집 결과가 없어도 "수집 전" 안내를 그린다(빈 탭 없음).
@@ -3376,10 +3395,11 @@ final class StatusMenuDashboardView: NSView {
 
     static func tabContentHeights(teamClaude: TeamClaudeHealth?, codex: CodexHealth?, teamCodex: TeamCodexPoolHealth?, usage: UsageData?,
                                   higgsfield: HiggsfieldCreditsData?, burnModel: SubscriptionBurnModel, notices: DashboardToolNotices,
-                                  overview: OverviewModel, cliTable: CliFleetTable? = nil) -> [DashboardTab: CGFloat] {
+                                  overview: OverviewModel, cliTable: CliFleetTable? = nil,
+                                  fleetMonitor: FleetMonitorState? = nil) -> [DashboardTab: CGFloat] {
         var heights: [DashboardTab: CGFloat] = [.overview: OverviewTabView.preferredHeight(overview)]
         let bodies = sectionBodies(teamClaude: teamClaude, codex: codex, teamCodex: teamCodex, usage: usage, higgsfield: higgsfield,
-                                   burnModel: burnModel, notices: notices, summaries: [:], cliTable: cliTable)
+                                   burnModel: burnModel, notices: notices, summaries: [:], cliTable: cliTable, fleetMonitor: fleetMonitor)
         for (tab, list) in bodies {
             let layout = dashboardSectionLayout(startY: bodyInset, bodies: list)
             heights[tab] = layout.sections.isEmpty ? PanelEmptyStateView.preferredHeight : layout.totalHeight + bodyInset
@@ -3490,6 +3510,8 @@ final class StatusMenuDashboardView: NSView {
         codexView = nil
         higgsfieldView = nil
         cliLanesView = nil
+        fleetToolsView = nil
+        nasView = nil
         burnView = nil
         usageView = nil
         modelView = nil
@@ -3502,6 +3524,8 @@ final class StatusMenuDashboardView: NSView {
         renderedUsageHeight = UsageDashboardView.preferredHeight(for: usage)
         renderedHiggsfieldHeight = HiggsfieldCreditsView.preferredHeight(for: higgsfield)
         renderedCliHeight = Self.cliHeight(cliTable)
+        renderedFleetToolsHeight = FleetToolsView.preferredHeight(fleetMonitor)
+        renderedNasHeight = NasStatusView.preferredHeight(fleetMonitor, expanded: nasExpanded)
         renderedTeamHeight = Self.teamContentHeight(teamClaude)
         renderedCodexHeight = Self.codexHeight(codex, teamCodex: teamCodex)
         let width = bounds.width
@@ -3528,7 +3552,8 @@ final class StatusMenuDashboardView: NSView {
         let summaries = withModelSummary(Self.sectionSummaries(teamClaude: teamClaude, codex: codex, teamCodex: teamCodex, usage: usage, higgsfield: higgsfield, notices: notices, staleNotes: laneStaleNotes))
         let bodies = Self.sectionBodies(teamClaude: teamClaude, codex: codex, teamCodex: teamCodex, usage: usage, higgsfield: higgsfield,
                                         burnModel: burnModel, notices: notices, summaries: summaries,
-                                        modelUsage: modelUsage, modelSelection: modelSelection, cliTable: cliTable)
+                                        modelUsage: modelUsage, modelSelection: modelSelection, cliTable: cliTable,
+                                        fleetMonitor: fleetMonitor, nasExpanded: nasExpanded)
         var allSections: [DashboardSection] = []
         for tab in DashboardTab.allCases where tab != .overview {
             let layout = dashboardSectionLayout(startY: Self.bodyInset, bodies: bodies[tab] ?? [])
@@ -3610,6 +3635,18 @@ final class StatusMenuDashboardView: NSView {
                     lanes.staleNotes = laneStaleNotes
                     cliLanesView = lanes
                     view = lanes
+                case "tools":
+                    let tools = FleetToolsView(frame: frame)
+                    tools.state = fleetMonitor
+                    fleetToolsView = tools
+                    view = tools
+                case "nas":
+                    let nas = NasStatusView(frame: frame)
+                    nas.state = fleetMonitor
+                    nas.expanded = nasExpanded
+                    nas.onToggle = { [weak self] in self?.toggleNasDetails() }
+                    nasView = nas
+                    view = nas
                 case "usage":
                     let usageDashboard = UsageDashboardView(frame: frame)
                     usageDashboard.usage = usage
@@ -3672,7 +3709,44 @@ final class StatusMenuDashboardView: NSView {
         out["model"] = ModelUsageTabView.summary(modelUsage, selection: modelSelection)
         // CLI 섹션 머리: 숨긴 줄까지 센 머신 수와 정상 수(CliFleetTable.sectionSummary).
         if let cliTable, out["cli"] != nil { out["cli"] = cliTable.sectionSummary }
+        if let fleetMonitor {
+            out["tools"] = fleetToolsSummary(fleetMonitor)
+            out["nas"] = fleetNasSummary(fleetMonitor)
+        }
         return out
+    }
+
+    /// 나스 요약 줄을 누르면 세부를 펼치거나 접는다. 나스 뷰 아래의 CLI 탭 섹션(머리·본문)만 그 높이 차만큼 옮긴다.
+    func toggleNasDetails() {
+        nasExpanded.toggle()
+        guard let view = nasView, let document = tabDocuments[.cli] else { return }
+        view.expanded = nasExpanded
+        let oldBottom = view.frame.maxY
+        let height = NasStatusView.preferredHeight(fleetMonitor, expanded: nasExpanded)
+        let delta = height - view.frame.height
+        renderedNasHeight = height
+        guard delta != 0 else { return }
+        view.frame.size.height = height
+        for subview in document.subviews where subview !== view && subview.frame.minY >= oldBottom - 0.5 {
+            subview.frame.origin.y += delta
+        }
+        let cliIDs = Set(DashboardTab.cli.sectionIDs)
+        sections = sections.map { section in
+            guard cliIDs.contains(section.id) else { return section }
+            let grows = section.id == "nas"
+            let shifts = !grows && section.y >= oldBottom - 0.5
+            guard grows || shifts else { return section }
+            return DashboardSection(id: section.id, title: section.title, summary: section.summary,
+                                    y: shifts ? section.y + delta : section.y,
+                                    height: grows ? section.height + delta : section.height)
+        }
+        for header in headerViews {
+            guard let id = header.section?.id, cliIDs.contains(id),
+                  let section = sections.first(where: { $0.id == id }) else { continue }
+            header.section = section
+        }
+        document.frame.size.height += delta
+        view.needsDisplay = true
     }
 
     /// 스냅샷: 모델 탭의 기간·지표를 고른다(클릭과 같은 경로).
@@ -3778,6 +3852,8 @@ final class StatusMenuDashboardView: NSView {
             || usageHeight != renderedUsageHeight
             || HiggsfieldCreditsView.preferredHeight(for: higgsfield) != renderedHiggsfieldHeight
             || Self.cliHeight(cliTable) != renderedCliHeight
+            || FleetToolsView.preferredHeight(fleetMonitor) != renderedFleetToolsHeight
+            || NasStatusView.preferredHeight(fleetMonitor, expanded: nasExpanded) != renderedNasHeight
             || Self.teamContentHeight(teamClaude) != renderedTeamHeight
             || Self.codexHeight(codex, teamCodex: teamCodex) != renderedCodexHeight
             || OverviewTabView.preferredHeight(overview) != renderedOverviewHeight
@@ -3837,6 +3913,10 @@ final class StatusMenuDashboardView: NSView {
         cliLanesView?.grok = grok
         cliLanesView?.staleNotes = laneStaleNotes
         cliLanesView?.agy = agy
+        fleetToolsView?.state = fleetMonitor
+        fleetToolsView?.needsDisplay = true
+        nasView?.state = fleetMonitor
+        nasView?.needsDisplay = true
         usageView?.usage = usage
         usageView?.staleNote = laneStaleNotes["usage"]
         usageView?.parallelCount = parallelCount
@@ -5054,6 +5134,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var cliTracker = CliLocalTracker()
     /// 본체 수집 결과(~/.claude/cache/fleet-cli.json). 파일이 없으면 nil(이 맥 한 줄).
     var currentCliFleetReport: CliFleetReport?
+    /// 본체 대시보드 값(도구별 토큰·나스). nil이면 설정이 없어 CLI 탭의 두 섹션을 숨긴다.
+    var currentFleetMonitor: FleetMonitorState?
+    var fleetMonitorClient: FleetMonitorClient?
+    var isFetchingFleetMonitor = false
+    var fleetMonitorTimer: Timer?
     /// 패널 링크(~/.config/cc-menubar/links.json). 없거나 틀리면 빈 목록이라 버튼이 숨는다.
     var currentLinks: [DashboardLink] = []
     /// 파일 넣기(~/.config/cc-menubar/importers.json, FileImporters.swift). 비면 동작과 끌어다 놓기를 숨긴다.
@@ -5411,6 +5496,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let t = higgsfieldTimer { RunLoop.main.add(t, forMode: .common) }
 
+        // 60초마다 본체 대시보드(도구별 토큰·나스). 요청은 URLSession 백그라운드 큐, 결과만 메인에서 반영한다.
+        fleetMonitorTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+            self?.loadFleetMonitorInBackground()
+        }
+        if let t = fleetMonitorTimer { RunLoop.main.add(t, forMode: .common) }
+
         qaTimer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.pollQARequest()
         }
@@ -5739,6 +5830,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loadGrokUsageInBackground(force: true)
         loadAgyUsageInBackground(force: true)
         loadModelUsageInBackground()
+        loadFleetMonitorInBackground()
     }
 
     /// 모델 탭 JSON을 읽는다. 로그 스캔은 수집기(scripts/model-usage-collector.py) 몫이고 여기서는 작은 결과 파일만 본다.
@@ -5891,6 +5983,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         dashboard.modelUsage = currentModelUsage
         dashboard.cliTable = currentCliTable
+        dashboard.fleetMonitor = currentFleetMonitor
         dashboard.links = currentLinks
         dashboard.updateContent(
             teamClaude: currentTeamClaude,
@@ -6006,6 +6099,47 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 fflush(stdout)
                 self.refreshBurnModel()
                 self.scheduleDashboardRefresh(reason: "loadAgyUsageInBackground")
+            }
+        }
+    }
+
+    // MARK: 본체 대시보드(도구별 토큰·나스)
+
+    /// 설정 파일(~/.config/cc-menubar/fleet-monitor.json 또는 env)을 백그라운드에서 읽고, 있으면 두 엔드포인트를 묻는다.
+    /// 설정이 없어지면 클라이언트를 버리고 섹션을 숨긴다. 주소가 바뀌면 앞선 값을 버린다(다른 대시보드의 값이 섞이지 않게).
+    func loadFleetMonitorInBackground() {
+        guard !isFetchingFleetMonitor else { return }
+        isFetchingFleetMonitor = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let base = FleetMonitorConfig.load()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard let base else {
+                    self.isFetchingFleetMonitor = false
+                    self.fleetMonitorClient?.invalidate()
+                    self.fleetMonitorClient = nil
+                    if self.currentFleetMonitor != nil {
+                        self.currentFleetMonitor = nil
+                        self.scheduleDashboardRefresh(reason: "loadFleetMonitorInBackground")
+                    }
+                    return
+                }
+                if self.fleetMonitorClient?.base != base {
+                    self.fleetMonitorClient?.invalidate()
+                    self.fleetMonitorClient = FleetMonitorClient(base: base)
+                    self.currentFleetMonitor = FleetMonitorState()
+                }
+                self.fleetMonitorClient?.fetch { [weak self] fetch in
+                    guard let self else { return }
+                    self.isFetchingFleetMonitor = false
+                    guard self.fleetMonitorClient?.base == base else { return }
+                    var state = self.currentFleetMonitor ?? FleetMonitorState()
+                    state.apply(tools: fetch.tools, nas: fetch.nas, now: Date())
+                    self.currentFleetMonitor = state
+                    print("FLEET-MONITOR: tools=\(state.toolsFailure?.rawValue ?? "ok") nas=\(state.nasFailure?.rawValue ?? "ok")")
+                    fflush(stdout)
+                    self.scheduleDashboardRefresh(reason: "loadFleetMonitorInBackground")
+                }
             }
         }
     }
@@ -6462,6 +6596,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dashboard.maxBodyHeight = dashboardMaxBodyHeight()
         dashboard.modelUsage = currentModelUsage
         dashboard.cliTable = currentCliTable
+        dashboard.fleetMonitor = currentFleetMonitor
         dashboard.links = currentLinks
 
         dashboard.updateContent(
@@ -6613,6 +6748,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dashboard.onOpenLink = { [weak self, weak menu] link in self?.openDashboardLink(link.url, menu: menu) }
         dashboard.modelUsage = currentModelUsage
         dashboard.cliTable = currentCliTable
+        dashboard.fleetMonitor = currentFleetMonitor
         dashboard.links = currentLinks
         dashboard.configure(
             teamClaude: currentTeamClaude,
@@ -7825,6 +7961,7 @@ if let emptyIndex = CommandLine.arguments.firstIndex(of: "--empty-home-snapshot"
     ))
     view.modelUsage = delegate.currentModelUsage
     view.cliTable = delegate.currentCliTable
+    view.fleetMonitor = delegate.currentFleetMonitor
     view.configure(
         teamClaude: delegate.currentTeamClaude, codex: delegate.currentCodex, teamCodex: delegate.currentTeamCodex,
         usage: delegate.currentData, higgsfield: delegate.currentHiggsfield,
@@ -7918,6 +8055,42 @@ if let dashIndex = CommandLine.arguments.firstIndex(of: "--dashboard-snapshot") 
     ))
     view.cliTable = cliTable
     view.links = links
+    // 본체 대시보드 값: 응답 모양 그대로 실제 파서로 읽는다. tokensError·nasError(실패 종류)를 주면 그 실패를 그린다
+    // (okAgeSeconds를 함께 주면 그만큼 앞선 성공 값 위에 실패를 얹어 "N분 전 값"을 그린다).
+    if let raw = fixture["fleetMonitor"] {
+        guard let monitor = raw as? [String: Any] else {
+            fputs("DASHBOARD-SNAPSHOT: fleetMonitor 픽스처 해석 실패 \(fixturePath)\n", stderr)
+            exit(1)
+        }
+        func body<T>(_ key: String, _ parse: (Data) -> Result<T, FleetFetchFailure>) -> Result<T, FleetFetchFailure>? {
+            guard let raw = monitor[key] else { return nil }
+            let data = (raw as? String).map { Data($0.utf8) } ?? ((try? JSONSerialization.data(withJSONObject: raw)) ?? Data())
+            return parse(data)
+        }
+        func failure(_ key: String) -> FleetFetchFailure? {
+            guard let name = monitor[key] as? String else { return nil }
+            guard let value = FleetFetchFailure(rawValue: name) else {
+                fputs("DASHBOARD-SNAPSHOT: fleetMonitor.\(key) 모르는 값 \(name)\n", stderr)
+                exit(1)
+            }
+            return value
+        }
+        let now = Date()
+        let okAge = (monitor["okAgeSeconds"] as? NSNumber)?.doubleValue ?? 0
+        let tools = body("tokens", FleetMonitorParse.tools)
+        let nas = body("nas", FleetMonitorParse.nas)
+        var state = FleetMonitorState()
+        if okAge > 0 {
+            // 앞선 성공 값 위에 지금의 실패를 얹는다.
+            state.apply(tools: tools ?? .failure(.unreachable), nas: nas ?? .failure(.unreachable), now: now.addingTimeInterval(-okAge))
+            state.apply(tools: failure("tokensError").map { .failure($0) } ?? tools ?? .failure(.unreachable),
+                        nas: failure("nasError").map { .failure($0) } ?? nas ?? .failure(.unreachable), now: now)
+        } else {
+            state.apply(tools: tools ?? .failure(failure("tokensError") ?? .unreachable),
+                        nas: nas ?? .failure(failure("nasError") ?? .unreachable), now: now)
+        }
+        view.fleetMonitor = state
+    }
     // 모델 탭: 픽스처의 "modelUsage"(수집기 JSON 모양)를 실제 파서로 읽는다. 없으면 "수집 전" 안내.
     view.modelUsage = (fixture["modelUsage"] as? [String: Any]).flatMap { raw in
         (try? JSONSerialization.data(withJSONObject: raw)).flatMap(ModelUsageReport.parse)
@@ -7940,6 +8113,8 @@ if let dashIndex = CommandLine.arguments.firstIndex(of: "--dashboard-snapshot") 
     if let expandIndex = CommandLine.arguments.firstIndex(of: "--expand"), CommandLine.arguments.indices.contains(expandIndex + 1) {
         view.openAccount(CommandLine.arguments[expandIndex + 1])
     }
+    // --expand-nas면 CLI 탭 나스 요약 줄을 누른 것처럼 세부를 펼친다(클릭과 같은 경로).
+    if CommandLine.arguments.contains("--expand-nas") { view.toggleNasDetails() }
     // --expand-codex <계정>이면 Codex 탭에서 그 계정의 구독 기록을 펼친다.
     if let expandIndex = CommandLine.arguments.firstIndex(of: "--expand-codex"), CommandLine.arguments.indices.contains(expandIndex + 1) {
         view.openCodexAccount(CommandLine.arguments[expandIndex + 1])
