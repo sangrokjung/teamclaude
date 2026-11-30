@@ -62,6 +62,8 @@ struct RemoteScreensTests {
 
         runActionChecks(ok)
         runSizeCapChecks()
+        runPortAndFileTypeChecks()
+        runActionListScrollChecks()
         print("RemoteScreensTests OK")
     }
 
@@ -77,6 +79,47 @@ struct RemoteScreensTests {
         precondition(opened == [ok.map(\.url)], "\(opened)")
         let eight = (0..<8).map { RemoteScreen(name: "m\($0)", url: URL(string: "vnc://100.64.0.\($0 + 1)")!) }
         precondition(remoteScreenActions(eight) { _ in }.count == 1, "row count must not grow with machines")
+    }
+
+    // 8. 포트 — 생략·5900은 받고 65536·정수 넘침·0은 거부. 일반 파일이 아닌 경로(FIFO)는 멈추지 않고 버린다.
+    static func runPortAndFileTypeChecks() {
+        func one(_ url: String) -> [RemoteScreen] { parse("{\"screens\":[{\"name\":\"a\",\"url\":\"\(url)\"}]}") }
+        precondition(one("vnc://100.64.0.1").count == 1)
+        precondition(one("vnc://100.64.0.1:5900").first?.url.port == 5900)
+        precondition(one("vnc://100.64.0.1:65536").isEmpty, "65536 rejected")
+        precondition(one("vnc://100.64.0.1:0").isEmpty, "0 rejected")
+        precondition(one("vnc://100.64.0.1:" + String(repeating: "9", count: 40)).isEmpty, "overflowing port rejected")
+        let fifo = NSTemporaryDirectory() + "remote-screens-fifo-\(UUID().uuidString)"
+        precondition(mkfifo(fifo, 0o600) == 0)
+        defer { unlink(fifo) }
+        let started = Date()
+        precondition(RemoteScreens.load(path: fifo).isEmpty, "fifo is not a config file")
+        precondition(Date().timeIntervalSince(started) < 2, "fifo must not block")
+    }
+
+    // 9. 동작 목록 스크롤 — 작은 패널에서 목록이 넘치면 틀은 남은 높이까지만, 끝까지 내리면 마지막 행(종료)이 틀 안에 온다.
+    static func runActionListScrollChecks() {
+        let groups: [DashboardAction.Group] = [.refresh, .refresh] + Array(repeating: .account, count: 3) + Array(repeating: .app, count: 9)
+        let actions = groups.enumerated().map { DashboardAction(id: "a\($0.offset)", group: $0.element, title: "t", detail: "") { nil } }
+        let content = DashboardActionListView.preferredHeight(actions)
+        let panel: CGFloat = 540, footer: CGFloat = 56
+        let frameH = DashboardActionListView.frameHeight(contentHeight: content, panelHeight: panel, footerHeight: footer)
+        precondition(content > frameH && frameH <= panel - footer - 14, "list must be clipped to the panel: \(content) \(frameH)")
+        let list = DashboardActionListView(frame: NSRect(x: 0, y: 0, width: DashboardActionListView.width, height: frameH))
+        list.actions = actions
+        precondition(list.actionIndex(at: NSPoint(x: 100, y: frameH - 4)) != actions.count - 1, "last row starts hidden")
+        list.scroll(by: 10_000)
+        precondition(list.scrollOffset == DashboardActionListView.maxScrollOffset(contentHeight: content, viewHeight: frameH))
+        let rows = DashboardActionListView.rowLayout(actions, offset: list.scrollOffset, width: list.bounds.width, viewHeight: frameH).rows
+        guard let last = rows.last, last.0 == actions.count - 1 else { preconditionFailure("last row must be reachable") }
+        precondition(last.1.minY >= 0 && last.1.maxY <= frameH, "last row fully inside: \(last.1)")
+        precondition(list.actionIndex(at: NSPoint(x: last.1.midX, y: last.1.midY)) == actions.count - 1)
+        list.scroll(by: -10_000)
+        precondition(list.scrollOffset == 0)
+        // 넘치지 않으면 틀은 내용 높이 그대로이고 스크롤은 0에 머문다.
+        let short = Array(actions.prefix(3))
+        let shortH = DashboardActionListView.preferredHeight(short)
+        precondition(DashboardActionListView.frameHeight(contentHeight: shortH, panelHeight: panel, footerHeight: footer) == shortH)
     }
 
     // 7. 64 KiB를 넘는 파일은 읽지 않는다(버튼 숨김).

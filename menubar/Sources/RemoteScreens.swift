@@ -24,8 +24,12 @@ enum RemoteScreens {
     }
 
     static func load(path: String = defaultPath()) -> [RemoteScreen] {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return [] }
-        defer { try? handle.close() }
+        // 비차단으로 열고 같은 디스크립터로 일반 파일인지 본다(FIFO·장치 파일이면 배경 읽기가 멈추지 않게 바로 버린다).
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        guard fd >= 0 else { return [] }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return [] }
         // 상한보다 1바이트 더 읽어 넘침을 가린다. 큰 파일을 통째로 읽지 않는다.
         guard let data = try? handle.read(upToCount: maxFileBytes + 1), data.count <= maxFileBytes else { return [] }
         return parse(data)
@@ -76,7 +80,10 @@ enum RemoteScreens {
               components.query == nil, components.fragment == nil,
               let host = components.host, isTailscaleIPv4(host) else { return nil }
         if let user = components.user, !validUser(user) { return nil }
-        if let port = components.port, !(1...65535).contains(port) { return nil }
+        // 포트를 적었으면 1...65535로 읽혀야 한다. 넘치는 숫자는 Foundation이 port=nil로 돌려줘 기본 포트로 새므로 따로 막는다.
+        if components.rangeOfPort != nil {
+            guard let port = components.port, (1...65535).contains(port) else { return nil }
+        }
         var clean = URLComponents()
         clean.scheme = "vnc"
         clean.user = components.user

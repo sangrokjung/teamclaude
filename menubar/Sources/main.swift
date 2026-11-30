@@ -3212,7 +3212,9 @@ final class StatusMenuDashboardView: NSView {
         bodyScroll.frame = NSRect(x: 0, y: headerHeight, width: width, height: max(0, bounds.height - headerHeight - footerHeight))
         for document in tabDocuments.values { document.frame.size.width = width }
         scrim.frame = NSRect(x: 0, y: 0, width: width, height: bounds.height - footerHeight)
-        let listHeight = DashboardActionListView.preferredHeight(actions)
+        // 목록이 패널보다 길면 남은 높이까지만 그리고 목록 안에서 스크롤한다(마지막 '종료'까지 누를 수 있게).
+        let listHeight = DashboardActionListView.frameHeight(contentHeight: DashboardActionListView.preferredHeight(actions),
+                                                             panelHeight: bounds.height, footerHeight: footerHeight)
         actionList.frame = NSRect(x: width - 8 - DashboardActionListView.width,
                                   y: max(8, bounds.height - footerHeight - 6 - listHeight),
                                   width: DashboardActionListView.width, height: listHeight)
