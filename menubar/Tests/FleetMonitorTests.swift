@@ -50,6 +50,7 @@ struct FleetMonitorTests {
         stateKeepsLastGood()
         englishText()
         safeConversions()
+        collectorContract()
         client()
         print("FleetMonitorTests OK")
     }
@@ -285,6 +286,67 @@ struct FleetMonitorTests {
         precondition(text.details.joined().contains("(0%)"), text.details.joined(separator: "\n"))
         precondition(!fleetToolRows(weird, now: now).isEmpty && !fleetToolsSummary(weird).isEmpty)
         print("✓ safeConversions")
+    }
+
+    // MARK: 7b. 나스 수집기 계약 세부(dotclaude PR #1011): 모르는 키·null 허용, 원본 파일엔 generated_at·stale이 없다,
+    // reachable=true + error="query_failed:<이름>"은 그 칸만 빔, reachable=false여도 collected_at은 남는다.
+    static func collectorContract() {
+        let smart = #"{"available":false,"reason":"needs_root","health":null,"percentage_used":null,"available_spare":null,"media_errors":null,"reallocated_sectors":null,"pending_sectors":null,"power_on_hours":null}"#
+        let raw = Data("""
+        {"schema":1,"reachable":true,"error":null,"uptime_s":1260239,
+         "ssd":[{"name":"nvme0n1","model":"YSO128GTLCW-E3C-2","size_bytes":128035676160,"temp_c":40.85,"smart":\(smart),"state":"live",
+                 "partitions":[{"mount":"/mnt/factory","size_bytes":8938496,"used_bytes":32768}],"future_key":{"x":1}}],
+         "disks":[{"name":"sda","model":"ST16000NT001-3MC","size_bytes":16000900661248,"temp_c":null,"smart":\(smart),"rotational":true}],
+         "raid":[{"name":"md1","level":"raid1","members_total":2,"members_up":1,"state":"rebuilding","progress_pct":8.5,"eta_min":921.0,"speed_kbs":258432}],
+         "volumes":[{"mount":"/volume1","size_bytes":15984379297792,"used_bytes":1381027172352}],
+         "collected_at":\(nowSeconds - 60),"new_top_level":"ignored"}
+        """.utf8)
+        var real = FleetMonitorState()
+        real.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(raw), now: now)
+        precondition(real.nasFailure == nil, "raw collector file must parse: \(String(describing: real.nasFailure))")
+        let realText = nasPresentation(real, now: now)
+        precondition(realText.summary == "RAID 복제 8.5% · 약 15시간 · SSD 41℃ · 1.3/14.5TB", realText.summary)
+        precondition(realText.word == "RAID 복제 중", realText.word)
+
+        func nas(reachable: Bool, error: String, raid: String = "[]") -> Data {
+            Data("""
+            {"schema":1,"generated_at":\(nowSeconds),"collected_at":\(nowSeconds - 120),"stale":false,"reachable":\(reachable),
+             "error":"\(error)","uptime_s":null,"ssd":[{"name":"nvme0n1","model":"m","size_bytes":10,"temp_c":40,"smart":\(smart)}],
+             "disks":[],"raid":\(raid),"volumes":[]}
+            """.utf8)
+        }
+        var partial = FleetMonitorState()
+        partial.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(nas(reachable: true, error: "query_failed:raid")), now: now)
+        let partialText = nasPresentation(partial, now: now)
+        precondition(partialText.word == "일부 조회 실패" && partialText.tone == .wait, partialText.word)
+        precondition(partialText.note.contains("조회 실패: raid"), partialText.note)
+        // RAID가 한쪽 빠졌으면 그쪽이 먼저다.
+        var partialDegraded = FleetMonitorState()
+        partialDegraded.apply(tools: .failure(.timeout),
+                              nas: FleetMonitorParse.nas(nas(reachable: true, error: "query_failed:smart",
+                                                             raid: #"[{"name":"md1","level":"raid1","members_total":2,"members_up":1,"state":"degraded"}]"#)),
+                              now: now)
+        let degradedText = nasPresentation(partialDegraded, now: now)
+        precondition(degradedText.word == "RAID 한쪽 빠짐" && degradedText.note.contains("조회 실패: smart"), "\(degradedText)")
+        // 다른 오류 글자는 종류 이름 그대로.
+        var other = FleetMonitorState()
+        other.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(nas(reachable: true, error: "parse_mdstat")), now: now)
+        precondition(nasPresentation(other, now: now).note.contains("오류: parse_mdstat"), nasPresentation(other, now: now).note)
+
+        var down = FleetMonitorState()
+        down.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(nas(reachable: false, error: "ssh_timeout")), now: now)
+        let downText = nasPresentation(down, now: now)
+        precondition(downText.word == "나스 연결 안 됨" && downText.tone == .error, downText.word)
+        precondition(downText.summary == "나스 응답 없음 · ssh_timeout", downText.summary)
+        precondition(downText.note.hasPrefix("수집 "), "the last collection time stays visible: \(downText.note)")
+
+        L10n.language = .en
+        defer { L10n.language = .ko }
+        let english = [nasPresentation(partial, now: now), nasPresentation(down, now: now)]
+            .flatMap { [$0.summary, $0.word, $0.note] }.joined(separator: "\n")
+        precondition(english.contains("Partial query failed") && english.contains("Query failed: raid"), english)
+        precondition(english.range(of: "[가-힣]", options: .regularExpression) == nil, english)
+        print("✓ collectorContract")
     }
 
     // MARK: 7. 영어 문구에 한글이 없다.

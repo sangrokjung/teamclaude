@@ -145,7 +145,8 @@ struct NasVolume: Equatable {
 }
 
 struct NasStatus: Equatable {
-    var generatedAt: Date
+    /// API가 감싸며 붙인 시각. 수집기 원본 파일에는 없다.
+    var generatedAt: Date?
     var collectedAt: Date?
     /// 대시보드가 정한 묵음(수집 시각이 10분보다 오래됨).
     var stale: Bool
@@ -246,7 +247,8 @@ enum FleetMonitorParse {
     // MARK: /api/nas
 
     /// schema는 JSON 정수 1만 받는다. 목록 원소가 하나라도 틀리면 전체를 거부한다
-    /// (틀린 RAID 줄을 버리면 한쪽 빠진 배열이 정상으로 보일 수 있다).
+    /// (틀린 RAID 줄을 버리면 한쪽 빠진 배열이 정상으로 보일 수 있다). 모르는 키는 무시하고, 값 칸의 null은 "모름"이다.
+    /// 필수는 schema·reachable뿐이다(수집기 원본 파일엔 generated_at·stale이 없다, dotclaude PR #1011).
     static func nas(_ data: Data) -> Result<NasStatus, FleetFetchFailure> {
         let root: [String: Any]
         switch object(data) {
@@ -257,9 +259,9 @@ enum FleetMonitorParse {
         }
         guard root["schema"] != nil else { return .failure(.missingField) }
         guard CliStatusCodec.isInteger(root["schema"], equalTo: 1) else { return .failure(.corrupt) }
-        guard let generated = timestamp(root["generated_at"]), let reachable = root["reachable"] as? Bool else {
-            return .failure(.missingField)
-        }
+        guard let reachable = root["reachable"] as? Bool else { return .failure(.missingField) }
+        let generated = timestamp(root["generated_at"])
+        if generated == nil, let raw = root["generated_at"], !(raw is NSNull) { return .failure(.corrupt) }
         guard case .value(let error) = optionalString(root, "error"),
               case .value(let uptime) = optionalCount(root, "uptime_s") else { return .failure(.corrupt) }
         let collectedRaw = root["collected_at"]

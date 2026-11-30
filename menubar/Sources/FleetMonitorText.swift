@@ -232,6 +232,13 @@ private func nasDeviceDetail(_ device: NasDevice, hdd: Bool) -> String {
     return parts.joined(separator: " · ")
 }
 
+/// 수집기 error 칸 → 글자. "query_failed:<이름>"은 그 조회만 실패했다는 뜻이고(그 칸만 비었다), 나머지는 종류 이름 그대로.
+private func nasErrorText(_ error: String) -> String {
+    let prefix = "query_failed:"
+    if error.hasPrefix(prefix) { return L10n.nasQueryFailed(String(error.dropFirst(prefix.count))) }
+    return L10n.nasErrorKind(error)
+}
+
 private func raidRank(_ raid: NasRaid) -> Int {
     switch raid.state {
     case .degraded: return 0
@@ -270,7 +277,7 @@ func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
     if let volume = nas.volumes.first { parts.append(fleetBytesPair(used: volume.usedBytes, size: volume.sizeBytes)) }
     let summary = parts.isEmpty ? L10n.nasOk : parts.joined(separator: " · ")
 
-    // 상태 글자: 대시보드 끊김 > RAID 한쪽 빠짐 > SMART 이상 > 갱신 지연 > 복제 중 > 정상.
+    // 상태 글자: 대시보드 끊김 > RAID 한쪽 빠짐 > SMART 이상 > 일부 조회 실패(error="query_failed:<이름>") > 갱신 지연 > 복제 중 > 정상.
     let devices = nas.ssd + nas.disks
     let word: String
     let tone: PanelTone
@@ -281,6 +288,8 @@ func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
         word = L10n.nasDegraded; tone = .error
     } else if devices.contains(where: { $0.smart.available && $0.smart.health == "failed" }) {
         word = L10n.nasSmartFailed; tone = .error
+    } else if nas.error != nil {
+        word = L10n.nasPartialFailure; tone = .wait
     } else if nas.stale {
         let minutes = nas.collectedAt.map { L10n.duration(seconds: fleetSecondsSince($0, now: now)) }
         word = minutes.map(L10n.nasStale) ?? L10n.fleetToolStale; tone = .wait
@@ -291,6 +300,7 @@ func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
     }
 
     var note: [String] = []
+    if let error = nas.error { note.append(nasErrorText(error)) }
     if devices.contains(where: { !$0.smart.available && $0.smart.reason == "needs_root" }) { note.append(L10n.nasSmartNeedsRoot) }
     if let collected { note.append(collected) }
 

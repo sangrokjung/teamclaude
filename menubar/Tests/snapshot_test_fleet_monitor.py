@@ -138,6 +138,21 @@ class FleetMonitorSnapshotTests(unittest.TestCase):
         self.assertIn("대시보드 연결 안 됨 · 응답 손상", joined)
         self.assertIn("갱신 지연 25분", joined)
 
+    def test_collector_error_is_written_out(self):
+        # 수집기 원본 모양(generated_at·stale 없음)과 필수 조회 하나 실패(reachable=true, error="query_failed:raid").
+        now = int(time.time())
+        raw = nas(now)
+        for key in ("generated_at", "stale"):
+            raw.pop(key)
+        raw["error"] = "query_failed:raid"
+        raw["raid"] = []
+        data = base_fixture()
+        data["fleetMonitor"] = {"tokens": tokens(now), "nas": raw}
+        result, joined, _ = self.render(data, name="fleet-ko-query-failed")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("일부 조회 실패", joined)
+        self.assertIn("조회 실패: raid", joined)
+
     def test_previous_values_are_labelled(self):
         now = int(time.time())
         data = base_fixture()

@@ -1185,6 +1185,9 @@ enum L10n {
     static var nasUnreachable: String { t("나스 연결 안 됨", "NAS unreachable") }
     static var nasNoSnapshot: String { t("나스 수집 기록 없음", "No NAS snapshot yet") }
     static func nasNoAnswer(_ kind: String) -> String { t("나스 응답 없음 · \(kind)", "NAS did not answer · \(kind)") }
+    static var nasPartialFailure: String { t("일부 조회 실패", "Partial query failed") }
+    static func nasQueryFailed(_ name: String) -> String { t("조회 실패: \(name)", "Query failed: \(name)") }
+    static func nasErrorKind(_ kind: String) -> String { t("오류: \(kind)", "Error: \(kind)") }
     static var nasSmartNeedsRoot: String { t("SMART 권한 없음", "SMART needs root") }
     static var nasSmartPassed: String { t("SMART 정상", "SMART OK") }
     static var nasSmartFailed: String { t("SMART 이상", "SMART failing") }
