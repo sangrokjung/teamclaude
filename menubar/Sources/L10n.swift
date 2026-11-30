@@ -1182,6 +1182,10 @@ enum L10n {
     static var nasRebuilding: String { t("RAID 복제 중", "RAID rebuilding") }
     static var nasDegraded: String { t("RAID 한쪽 빠짐", "RAID degraded") }
     static var nasUnknown: String { t("상태 모름", "Status unknown") }
+    static func fleetValueAgeReceived(_ age: String) -> String { t("\(age) 전 값(수신 기준)", "values from \(age) ago (by receipt)") }
+    static func nasRecordAge(_ age: String) -> String { t("\(age) 전 기록", "recorded \(age) ago") }
+    static func nasHddTemp(_ temp: String) -> String { t("하드 \(temp)", "HDD \(temp)") }
+    static func nasDevicesSeen(_ count: Int) -> String { t("장치 \(count)개 확인", "\(count) devices seen") }
     static var nasUnknownSummary: String { t("나스 상태 모름", "NAS status unknown") }
     static func fleetToolsSubtotal(known: Int, of total: Int, value: String) -> String {
         t("확인된 \(known)/\(total)개 도구 소계 \(value)", "Subtotal of \(known)/\(total) tools \(value)")

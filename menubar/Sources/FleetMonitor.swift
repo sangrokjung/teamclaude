@@ -170,11 +170,32 @@ enum FleetMonitorParse {
     /// 화면에 오는 글자 칸의 길이 상한(경계에서 자른다 — 긴 값 하나가 그리기를 붙잡지 않게).
     static let maxErrorLength = 80
     static let maxNameLength = 40
+    /// 글자 수와 따로 두는 UTF-8 바이트 상한. 결합 문자가 수천 개 붙은 "한 글자"도 그리기 전에 자른다.
+    static let maxErrorBytes = 320
+    static let maxNameBytes = 160
 
-    /// 상한을 넘으면 앞부분 + "…"(결과 길이 = 상한).
-    static func capped(_ value: String, _ limit: Int) -> String {
-        guard value.count > limit, limit > 1 else { return value }
-        return String(value.prefix(limit - 1)) + "…"
+    /// 글자 수(limit)나 UTF-8 바이트(bytes)를 넘으면 들어가는 앞부분 + "…".
+    /// 한 글자가 혼자 바이트 상한을 넘으면 그 글자부터 버린다. 앞에서부터 세다 멈추므로 긴 값 전체를 훑지 않는다.
+    static func capped(_ value: String, _ limit: Int, bytes: Int? = nil) -> String {
+        let byteLimit = bytes ?? limit * 4
+        let ellipsis = "…"
+        var out = ""
+        var count = 0
+        var used = 0
+        var index = value.startIndex
+        while index < value.endIndex {
+            let character = value[index]
+            let size = String(character).utf8.count
+            if count + 1 > limit || used + size > byteLimit { break }
+            out.append(character)
+            count += 1
+            used += size
+            index = value.index(after: index)
+        }
+        if index == value.endIndex { return out }
+        // 말줄임표 자리를 비운다(글자 수·바이트 둘 다).
+        while !out.isEmpty, out.count + 1 > limit || out.utf8.count + ellipsis.utf8.count > byteLimit { out.removeLast() }
+        return out + ellipsis
     }
 
     /// 불리언이 아닌, 정수 값을 가진 0 이상 상한 미만의 수.
@@ -198,16 +219,17 @@ enum FleetMonitorParse {
         return .value(value)
     }
 
-    private static func optionalString(_ row: [String: Any], _ key: String, limit: Int = maxNameLength) -> Field<String> {
+    private static func optionalString(_ row: [String: Any], _ key: String, limit: Int = maxNameLength,
+                                       bytes: Int = maxNameBytes) -> Field<String> {
         guard let raw = row[key], !(raw is NSNull) else { return .value(nil) }
         guard let value = raw as? String else { return .invalid }
-        return .value(capped(value, limit))
+        return .value(capped(value, limit, bytes: bytes))
     }
 
     /// 비어 있지 않은 필수 이름 칸(잘라서 돌려준다).
     private static func name(_ row: [String: Any], _ key: String) -> String? {
         guard let value = row[key] as? String, !value.isEmpty else { return nil }
-        return capped(value, maxNameLength)
+        return capped(value, maxNameLength, bytes: maxNameBytes)
     }
 
     private static func optionalTimestamp(_ row: [String: Any], _ key: String) -> Field<Date> {
@@ -294,7 +316,7 @@ enum FleetMonitorParse {
         guard case .value(let generated) = optionalTimestamp(root, "generated_at"),
               case .value(let collectedAt) = optionalTimestamp(root, "collected_at"),
               case .value(let stale) = optionalBool(root, "stale"),
-              case .value(let error) = optionalString(root, "error", limit: maxErrorLength),
+              case .value(let error) = optionalString(root, "error", limit: maxErrorLength, bytes: maxErrorBytes),
               case .value(let uptime) = optionalCount(root, "uptime_s") else { return .failure(.corrupt) }
         guard let ssd = list(root["ssd"], device), let disks = list(root["disks"], device),
               let raid = list(root["raid"], raidRow), let volumes = list(root["volumes"], volume) else {
@@ -359,7 +381,7 @@ enum FleetMonitorParse {
               case .value(let progress) = optionalNumber(row, "progress_pct", range: 0...100),
               case .value(let eta) = optionalNumber(row, "eta_min", range: 0...10_000_000),
               case .value(let speed) = optionalCount(row, "speed_kbs") else { return nil }
-        return NasRaid(name: name, level: capped(levelRaw, maxNameLength), membersTotal: total, membersUp: up, state: state,
+        return NasRaid(name: name, level: capped(levelRaw, maxNameLength, bytes: maxNameBytes), membersTotal: total, membersUp: up, state: state,
                        progressPercent: progress, etaMinutes: eta, speedKBs: speed)
     }
 

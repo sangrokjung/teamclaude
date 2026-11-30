@@ -45,7 +45,9 @@ final class FleetMonitorPoller {
         if client?.base != base {
             client?.invalidate()
             client = makeClient(base)
+            // 앞 주소의 값을 버린 사실을 바로 알린다(열린 패널에 새 주소 응답 전까지 앞 값이 남지 않게).
             state = FleetMonitorState()
+            onChange?()
         }
         client?.fetch { [weak self] result in
             guard let self else { return }
@@ -68,11 +70,7 @@ extension FleetMonitorState {
     /// 본문은 실제 파서를 지난다(문자열이면 그 글자 그대로). 명시한 오류가 항상 본문보다 우선한다.
     /// okAgeSeconds를 주면 본문을 그만큼 앞선 성공 값으로 넣고, 그 위에 지금의 결과(오류가 있으면 오류)를 얹는다("N분 전 값").
     static func fixture(_ monitor: [String: Any], now: Date) -> Result<FleetMonitorState, FleetFixtureError> {
-        func body<T>(_ key: String, _ parse: (Data) -> Result<T, FleetFetchFailure>) -> Result<T, FleetFetchFailure>? {
-            guard let raw = monitor[key] else { return nil }
-            let data = (raw as? String).map { Data($0.utf8) } ?? ((try? JSONSerialization.data(withJSONObject: raw)) ?? Data())
-            return parse(data)
-        }
+        // 오류부터 읽는다. 오류가 있고 앞선 값(okAgeSeconds)도 없으면 본문은 보지 않는다.
         func failure(_ key: String) -> Result<FleetFetchFailure?, FleetFixtureError> {
             guard let raw = monitor[key] else { return .success(nil) }
             guard let name = raw as? String, let value = FleetFetchFailure(rawValue: name) else {
@@ -80,18 +78,35 @@ extension FleetMonitorState {
             }
             return .success(value)
         }
-        let tools = body("tokens", FleetMonitorParse.tools)
-        let nas = body("nas", FleetMonitorParse.nas)
+        /// 본문은 JSON 객체·배열(직렬화해 파서로) 또는 문자열(그 글자 그대로)만. null·수·불리언은 직렬화하지 않고 거부한다.
+        func body<T>(_ key: String, _ parse: (Data) -> Result<T, FleetFetchFailure>) -> Result<Result<T, FleetFetchFailure>?, FleetFixtureError> {
+            guard let raw = monitor[key] else { return .success(nil) }
+            if let text = raw as? String { return .success(parse(Data(text.utf8))) }
+            guard raw is [String: Any] || raw is [Any], JSONSerialization.isValidJSONObject(raw),
+                  let data = try? JSONSerialization.data(withJSONObject: raw) else {
+                return .failure(FleetFixtureError(message: "fleetMonitor.\(key) 본문은 객체·배열·문자열이어야 함"))
+            }
+            return .success(parse(data))
+        }
+        let okAge = (monitor["okAgeSeconds"] as? NSNumber)?.doubleValue ?? 0
         let toolsError: FleetFetchFailure?
         let nasError: FleetFetchFailure?
         switch (failure("tokensError"), failure("nasError")) {
         case (.success(let a), .success(let b)): toolsError = a; nasError = b
         case (.failure(let error), _), (_, .failure(let error)): return .failure(error)
         }
+        let needsTools = toolsError == nil || okAge > 0
+        let needsNas = nasError == nil || okAge > 0
+        let tools: Result<[FleetToolUsage], FleetFetchFailure>?
+        let nas: Result<NasStatus, FleetFetchFailure>?
+        switch (needsTools ? body("tokens", FleetMonitorParse.tools) : .success(nil),
+                needsNas ? body("nas", FleetMonitorParse.nas) : .success(nil)) {
+        case (.success(let a), .success(let b)): tools = a; nas = b
+        case (.failure(let error), _), (_, .failure(let error)): return .failure(error)
+        }
         let nowTools: Result<[FleetToolUsage], FleetFetchFailure> = toolsError.map { .failure($0) } ?? tools ?? .failure(.unreachable)
         let nowNas: Result<NasStatus, FleetFetchFailure> = nasError.map { .failure($0) } ?? nas ?? .failure(.unreachable)
         var state = FleetMonitorState()
-        let okAge = (monitor["okAgeSeconds"] as? NSNumber)?.doubleValue ?? 0
         if okAge > 0 {
             state.apply(tools: tools ?? .failure(.unreachable), nas: nas ?? .failure(.unreachable), now: now.addingTimeInterval(-okAge))
         }

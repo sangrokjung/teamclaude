@@ -266,16 +266,38 @@ func nasStaleAge(_ nas: NasStatus, now: Date) -> String? {
     return age.map { L10n.duration(seconds: $0) } ?? ""
 }
 
+/// 값의 나이. collected_at이 있으면 수집 기준이고, 없을 때만 마지막 수신 시각 기준이다(화면에 "수신 기준"이라고 밝힌다).
+struct NasAge: Equatable {
+    let seconds: Int
+    let byReceipt: Bool
+}
+
+/// 도달 여부·전송 실패를 판정하기 전에 한 번 계산한다. 다음 폴링이 실패해도 수집 기준을 그대로 쓴다.
+func nasAge(_ nas: NasStatus, receivedAt: Date?, now: Date) -> NasAge? {
+    if let collected = nas.collectedAt { return NasAge(seconds: fleetSecondsSince(collected, now: now), byReceipt: false) }
+    return receivedAt.map { NasAge(seconds: fleetSecondsSince($0, now: now), byReceipt: true) }
+}
+
+private func nasValueAgeText(_ age: NasAge) -> String {
+    let duration = L10n.duration(seconds: age.seconds)
+    return age.byReceipt ? L10n.fleetValueAgeReceived(duration) : L10n.fleetValueAge(duration)
+}
+
 /// 앞선 값을 보이는 중의 상태 글자: "연결 안 됨 · <이유> · N분 전 값".
-private func nasCachedFailureWord(_ failure: FleetFetchFailure, okAt: Date?, now: Date) -> String {
+private func nasCachedFailureWord(_ failure: FleetFetchFailure, age: NasAge?) -> String {
     var parts = [L10n.fleetDisconnectedShort, fleetFailureReason(failure, nas: true)]
-    if let okAt { parts.append(L10n.fleetValueAge(L10n.duration(seconds: fleetSecondsSince(okAt, now: now)))) }
+    if let age { parts.append(nasValueAgeText(age)) }
     return parts.joined(separator: " · ")
 }
 
-/// 관측한 것이 하나라도 있는가. reachable=true여도 목록이 모두 비었으면 건강을 말할 수 없다.
+/// 건강을 판정할 관측값이 있는 장치인가. 이름만 있거나 SMART를 못 읽었을 뿐이면 관측이 아니다.
+private func nasDeviceObserved(_ device: NasDevice) -> Bool {
+    device.tempC != nil || device.state != nil || device.smart.available || device.smart.health != nil || !device.partitions.isEmpty
+}
+
+/// 관측한 것이 하나라도 있는가. reachable=true여도 관측값이 없으면 건강을 말할 수 없다("상태 모름").
 private func nasObserved(_ nas: NasStatus) -> Bool {
-    !(nas.ssd.isEmpty && nas.disks.isEmpty && nas.raid.isEmpty && nas.volumes.isEmpty)
+    !nas.raid.isEmpty || !nas.volumes.isEmpty || (nas.ssd + nas.disks).contains(where: nasDeviceObserved)
 }
 
 /// 한 줄 요약: 가장 나쁜 RAID · SSD 최고 온도 · 첫 볼륨 사용량.
@@ -284,13 +306,17 @@ private func nasSummaryLine(_ nas: NasStatus) -> String {
     var parts: [String] = []
     if let worst = nas.raid.min(by: { raidRank($0) < raidRank($1) }) { parts.append(nasRaidSummary(worst)) }
     if let hottest = nas.ssd.compactMap(\.tempC).max() { parts.append(L10n.nasSsdTemp(nasTemp(hottest))) }
+    if let hottest = nas.disks.compactMap(\.tempC).max() { parts.append(L10n.nasHddTemp(nasTemp(hottest))) }
     if let volume = nas.volumes.first { parts.append(fleetBytesPair(used: volume.usedBytes, size: volume.sizeBytes)) }
-    return parts.isEmpty ? L10n.nasUnknownSummary : parts.joined(separator: " · ")
+    if parts.isEmpty { parts.append(L10n.nasDevicesSeen((nas.ssd + nas.disks).filter(nasDeviceObserved).count)) }
+    return parts.joined(separator: " · ")
 }
 
 /// 상태 글자: 대시보드 끊김 > 관측 없음 > RAID 한쪽 빠짐 > SMART 이상 > 일부 조회 실패 > 갱신 지연 > 복제 중 > 정상.
 private func nasStatusWord(_ nas: NasStatus, _ state: FleetMonitorState, staleAge: String?, now: Date) -> (String, PanelTone) {
-    if let failure = state.nasFailure { return (nasCachedFailureWord(failure, okAt: state.nasOkAt, now: now), .wait) }
+    if let failure = state.nasFailure {
+        return (nasCachedFailureWord(failure, age: nasAge(nas, receivedAt: state.nasOkAt, now: now)), .wait)
+    }
     if !nasObserved(nas) { return (L10n.nasUnknown, .off) }
     let devices = nas.ssd + nas.disks
     if nas.raid.contains(where: { $0.state == .degraded }) { return (L10n.nasDegraded, .error) }
@@ -329,11 +355,23 @@ func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
     }
     let collected = nas.collectedAt.map { L10n.nasCollected(fleetClockFormatter.string(from: $0)) }
 
+    let age = nasAge(nas, receivedAt: state.nasOkAt, now: now)
+
     guard nas.reachable else {
         let summary = nas.error == "no_snapshot" ? L10n.nasNoSnapshot : L10n.nasNoAnswer(nas.error ?? StatusVocabulary.none)
-        let (word, tone): (String, PanelTone) = state.nasFailure.map { (nasCachedFailureWord($0, okAt: state.nasOkAt, now: now), .wait) }
-            ?? (L10n.nasUnreachable, .error)
-        return NasPresentation(summary: summary, word: word, tone: tone, note: collected ?? "", details: [], dimmed: state.nasFailure != nil)
+        // 연결 실패 기록도 수집 기준으로 묵었으면 지금의 장애가 아니라 "N분 전 기록"이다.
+        let oldRecord = age.map { !$0.byReceipt && $0.seconds > nasStaleAfterSeconds } ?? false
+        let word: String
+        let tone: PanelTone
+        if let failure = state.nasFailure {
+            word = nasCachedFailureWord(failure, age: age); tone = .wait
+        } else if oldRecord, let age {
+            word = "\(L10n.nasUnreachable) · \(L10n.nasRecordAge(L10n.duration(seconds: age.seconds)))"; tone = .error
+        } else {
+            word = L10n.nasUnreachable; tone = .error
+        }
+        return NasPresentation(summary: summary, word: word, tone: tone, note: collected ?? "", details: [],
+                               dimmed: state.nasFailure != nil || oldRecord)
     }
 
     let staleAge = nasStaleAge(nas, now: now)

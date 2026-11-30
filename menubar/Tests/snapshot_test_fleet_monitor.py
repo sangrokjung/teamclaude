@@ -156,12 +156,13 @@ class FleetMonitorSnapshotTests(unittest.TestCase):
     def test_previous_values_are_labelled(self):
         now = int(time.time())
         data = base_fixture()
-        data["fleetMonitor"] = {"tokens": tokens(now), "nas": nas(now), "okAgeSeconds": 300,
+        # 토큰은 마지막 수신(5분 전) 기준, 나스는 수집 시각(6분 전) 기준으로 나이를 단다.
+        data["fleetMonitor"] = {"tokens": tokens(now), "nas": nas(now, collected_age=360), "okAgeSeconds": 300,
                                 "tokensError": "unreachable", "nasError": "unreachable"}
         result, joined, _ = self.render(data)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("대시보드 연결 안 됨 · 응답 없음 · 5분 전 값", joined)
-        self.assertGreaterEqual(joined.count("연결 안 됨 · 응답 없음 · 5분 전 값"), 2, "tools notice and NAS word both give the reason and the age")
+        self.assertIn("연결 안 됨 · 응답 없음 · 6분 전 값", joined)
         self.assertIn("Claude Code", joined, "earlier values stay, dimmed")
 
     def test_hidden_without_config(self):
