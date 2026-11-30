@@ -806,6 +806,8 @@ enum L10n {
         ok == machines ? t("\(machines)대 모두 정상", "all \(machines) OK") : t("\(machines)대 중 정상 \(ok)", "\(ok) of \(machines) OK")
     }
     static var linkActionDetail: String { t("브라우저에서 열기", "Open in browser") }
+    static var remoteScreensAll: String { t("원격 화면 전체 열기", "Open all remote screens") }
+    static func remoteScreensAllDetail(_ count: Int) -> String { t("워커 \(count)대 화면 공유", "Screen share \(count) machines") }
     static var titleClaudeSlow: String { t("Claude 응답 지연", "Claude slow") }
     static var titleClaudeMeasuring: String { t("Claude 측정 중", "Claude measuring") }
     static var hintServerConnectFailed: String { t("teamclaude 서버 연결 실패", "Could not reach the teamclaude server") }

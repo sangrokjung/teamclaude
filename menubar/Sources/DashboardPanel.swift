@@ -386,7 +386,9 @@ final class DashboardActionListView: NSView {
     static let rowHeight: CGFloat = 36
     static let groupHeadHeight: CGFloat = 26
 
-    var actions: [DashboardAction] = [] { didSet { needsDisplay = true } }
+    var actions: [DashboardAction] = [] { didSet { clampScrollOffset(); needsDisplay = true } }
+    /// 목록이 패널보다 길 때 내려간 거리. 휠로 바꾸며 0...maxScrollOffset 안에 둔다(작은 패널에서도 마지막 행까지 누를 수 있게).
+    private(set) var scrollOffset: CGFloat = 0 { didSet { if oldValue != scrollOffset { needsDisplay = true } } }
     var onRun: ((DashboardAction) -> Void)?
     private var rowRects: [(Int, NSRect)] = []
     private var hovered: Int? { didSet { if oldValue != hovered { needsDisplay = true } } }
@@ -412,6 +414,66 @@ final class DashboardActionListView: NSView {
         return height
     }
 
+    /// 패널 안에서 목록 틀이 차지할 높이. 내용이 남은 공간보다 길면 남은 공간까지만 쓰고 나머지는 스크롤한다.
+    static func frameHeight(contentHeight: CGFloat, panelHeight: CGFloat, footerHeight: CGFloat) -> CGFloat {
+        let available = max(rowHeight + 12, panelHeight - footerHeight - 6 - 8)
+        return min(contentHeight, available)
+    }
+
+    static func maxScrollOffset(contentHeight: CGFloat, viewHeight: CGFloat) -> CGFloat {
+        max(0, contentHeight - viewHeight)
+    }
+
+    /// 그룹 제목과 행의 위치(스크롤 반영). 틀 밖으로 완전히 나간 행은 누를 수 없게 rows에서 뺀다.
+    static func rowLayout(_ actions: [DashboardAction], offset: CGFloat, width: CGFloat, viewHeight: CGFloat)
+        -> (heads: [(DashboardAction.Group, CGFloat)], rows: [(Int, NSRect)]) {
+        var heads: [(DashboardAction.Group, CGFloat)] = []
+        var rows: [(Int, NSRect)] = []
+        var y: CGFloat = 6 - offset
+        var last: DashboardAction.Group?
+        for (index, action) in actions.enumerated() {
+            if action.group != last {
+                heads.append((action.group, y))
+                y += groupHeadHeight
+                last = action.group
+            }
+            let row = NSRect(x: 6, y: y, width: width - 12, height: rowHeight)
+            if row.maxY > 0 && row.minY < viewHeight { rows.append((index, row)) }
+            y += rowHeight
+        }
+        return (heads, rows)
+    }
+
+    private func clampScrollOffset() {
+        let limit = Self.maxScrollOffset(contentHeight: Self.preferredHeight(actions), viewHeight: bounds.height)
+        scrollOffset = min(max(0, scrollOffset), limit)
+    }
+
+    /// 휠·트랙패드로 목록을 내린다. 테스트와 접근성 경로도 이 함수로 스크롤한다.
+    func scroll(by delta: CGFloat) {
+        scrollOffset += delta
+        clampScrollOffset()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        clampScrollOffset()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let step = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
+        scroll(by: -step)
+        let point = convert(event.locationInWindow, from: nil)
+        hovered = Self.rowLayout(actions, offset: scrollOffset, width: bounds.width, viewHeight: bounds.height).rows
+            .first { $0.1.contains(point) }?.0
+    }
+
+    /// 눌린 지점의 동작 번호. 그리기 전에도 같은 배치로 판단한다(그린 결과에 기대지 않는다).
+    func actionIndex(at point: NSPoint) -> Int? {
+        Self.rowLayout(actions, offset: scrollOffset, width: bounds.width, viewHeight: bounds.height).rows
+            .first { $0.1.contains(point) }?.0
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setAccessibilityElement(true)
@@ -430,15 +492,13 @@ final class DashboardActionListView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        hovered = rowRects.first { $0.1.contains(point) }?.0
+        hovered = actionIndex(at: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseExited(with event: NSEvent) { hovered = nil }
 
     override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        guard let index = rowRects.first(where: { $0.1.contains(point) })?.0, actions.indices.contains(index) else { return }
+        guard let index = actionIndex(at: convert(event.locationInWindow, from: nil)), actions.indices.contains(index) else { return }
         onRun?(actions[index])
     }
 
@@ -452,17 +512,16 @@ final class DashboardActionListView: NSView {
         NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1).offsetBy(dx: 0, dy: 3), xRadius: 11, yRadius: 11).fill()
         PanelDraw.fillRound(bounds, TeamClaudePalette.raised, 11)
         PanelDraw.strokeRound(bounds, TeamClaudePalette.lineStrong, 11)
-        rowRects = []
-        var y: CGFloat = 6
-        var last: DashboardAction.Group?
-        for (index, action) in actions.enumerated() {
-            if action.group != last {
-                PanelDraw.meta(Self.groupTitle(action.group), 16, y + 8)
-                y += Self.groupHeadHeight
-                last = action.group
-            }
-            let row = NSRect(x: 6, y: y, width: bounds.width - 12, height: Self.rowHeight)
-            rowRects.append((index, row))
+        let layout = Self.rowLayout(actions, offset: scrollOffset, width: bounds.width, viewHeight: bounds.height)
+        rowRects = layout.rows
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 10, yRadius: 10).addClip()
+        for (group, headY) in layout.heads where headY + Self.groupHeadHeight > 0 && headY < bounds.height {
+            PanelDraw.meta(Self.groupTitle(group), 16, headY + 8)
+        }
+        for (index, row) in layout.rows {
+            let action = actions[index]
             let active = index == hovered
             if active { PanelDraw.fillRound(row, NSColor.white.withAlphaComponent(0.07), 8) }
             let titleColor = active ? (action.danger ? TeamClaudePalette.ember : TeamClaudePalette.fg) : TeamClaudePalette.fg2
@@ -479,7 +538,6 @@ final class DashboardActionListView: NSView {
             }
             let title = PanelDraw.clipped(action.title, TeamClaudePalette.bodyFont, maxWidth: right - row.minX - 10)
             PanelDraw.text(title, row.minX + 10, row.midY - 8, TeamClaudePalette.bodyFont, titleColor)
-            y += Self.rowHeight
         }
     }
 }
