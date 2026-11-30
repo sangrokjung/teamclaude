@@ -6,6 +6,19 @@ import Cocoa
 
 private let fleetTotalFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
 
+/// 폭을 넘는 글자는 시스템 말줄임(byTruncatingTail)으로 한 번에 그린다. 그린 폭(최대 maxWidth)을 돌려준다.
+@discardableResult
+private func fleetDrawTruncated(_ value: String, _ x: CGFloat, _ y: CGFloat, _ font: NSFont, _ color: NSColor, maxWidth: CGFloat) -> CGFloat {
+    guard maxWidth > 0, !value.isEmpty else { return 0 }
+    let style = NSMutableParagraphStyle()
+    style.lineBreakMode = .byTruncatingTail
+    let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: style]
+    let height = ceil(font.ascender - font.descender + font.leading) + 2
+    (value as NSString).draw(with: NSRect(x: x, y: y, width: maxWidth, height: height),
+                             options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attributes, context: nil)
+    return min(PanelDraw.width(value, font), maxWidth)
+}
+
 final class FleetToolsView: NSView {
     static let rowHeight: CGFloat = 40
     static let noticeHeight: CGFloat = 26
@@ -67,8 +80,7 @@ final class FleetToolsView: NSView {
 
     private func drawNotice(_ text: String, tone: PanelTone, y: CGFloat, left: CGFloat, right: CGFloat) {
         PanelDraw.dot(left, centerY: y + 11, tone.color)
-        PanelDraw.text(PanelDraw.clipped(text, TeamClaudePalette.captionFont, maxWidth: right - left - 14), left + 14, y + 3,
-                       TeamClaudePalette.captionFont, TeamClaudePalette.fg2)
+        fleetDrawTruncated(text, left + 14, y + 3, TeamClaudePalette.captionFont, TeamClaudePalette.fg2, maxWidth: right - left - 14)
     }
 
     private func drawRow(_ row: FleetToolRow, y: CGFloat, left: CGFloat, right: CGFloat) {
@@ -90,8 +102,7 @@ final class FleetToolsView: NSView {
         }
         let room = metaLeft - 12 - (left + 14)
         if !row.breakdown.isEmpty, room > 24 {
-            PanelDraw.text(PanelDraw.clipped(row.breakdown, TeamClaudePalette.legendFont, maxWidth: room), left + 14, lineY,
-                           TeamClaudePalette.legendFont, TeamClaudePalette.fg3)
+            fleetDrawTruncated(row.breakdown, left + 14, lineY, TeamClaudePalette.legendFont, TeamClaudePalette.fg3, maxWidth: room)
         }
     }
 }
@@ -165,26 +176,23 @@ final class NasStatusView: NSView {
         if let toggle {
             summaryRight = PanelDraw.right(toggle, right, 5, TeamClaudePalette.captionFont, TeamClaudePalette.fg2) - 10
         }
-        PanelDraw.text(PanelDraw.clipped(text.summary, TeamClaudePalette.bodyFont, maxWidth: summaryRight - (left + 14)),
-                       left + 14, 4, TeamClaudePalette.bodyFont, valueColor)
+        fleetDrawTruncated(text.summary, left + 14, 4, TeamClaudePalette.bodyFont, valueColor, maxWidth: summaryRight - (left + 14))
 
         // 둘째 줄: 상태 글자(톤 색) · 부가 설명(fg3).
         let wordColor = text.tone == .off || text.tone == .ready ? TeamClaudePalette.fg2 : text.tone.color
-        let wordWidth = PanelDraw.text(PanelDraw.clipped(text.word, TeamClaudePalette.legendMediumFont, maxWidth: right - left - 14),
-                                       left + 14, 23, TeamClaudePalette.legendMediumFont, wordColor)
+        let wordWidth = fleetDrawTruncated(text.word, left + 14, 23, TeamClaudePalette.legendMediumFont, wordColor,
+                                           maxWidth: right - left - 14)
         if !text.note.isEmpty {
             let x = left + 14 + wordWidth + 6
             let note = "· " + text.note
-            PanelDraw.text(PanelDraw.clipped(note, TeamClaudePalette.legendFont, maxWidth: right - x), x, 23,
-                           TeamClaudePalette.legendFont, TeamClaudePalette.fg3)
+            fleetDrawTruncated(note, x, 23, TeamClaudePalette.legendFont, TeamClaudePalette.fg3, maxWidth: right - x)
         }
 
         guard expanded, !text.details.isEmpty else { return }
         PanelDraw.hairline(left, right, Self.summaryHeight)
         var y = Self.summaryHeight + 8
         for line in text.details {
-            PanelDraw.text(PanelDraw.clipped(line, TeamClaudePalette.legendFont, maxWidth: right - (left + 14)), left + 14, y,
-                           TeamClaudePalette.legendFont, text.dimmed ? TeamClaudePalette.fg3 : TeamClaudePalette.fg2)
+            fleetDrawTruncated(line, left + 14, y, TeamClaudePalette.legendFont, text.dimmed ? TeamClaudePalette.fg3 : TeamClaudePalette.fg2, maxWidth: right - (left + 14))
             y += Self.detailLineHeight
         }
     }

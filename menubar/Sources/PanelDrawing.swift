@@ -67,9 +67,15 @@ enum PanelDraw {
     static func clipped(_ value: String, _ font: NSFont, maxWidth: CGFloat) -> String {
         guard maxWidth > 0 else { return "" }
         if width(value, font) <= maxWidth { return value }
-        var trimmed = value
-        while !trimmed.isEmpty, width(trimmed + "…", font) > maxWidth { trimmed.removeLast() }
-        return trimmed.isEmpty ? "" : trimmed + "…"
+        // 들어가는 가장 긴 앞부분을 이분 탐색으로 찾는다(한 글자씩 지우면 긴 값에서 메인 스레드를 오래 붙잡는다).
+        let characters = Array(value)
+        var low = 0
+        var high = characters.count - 1
+        while low < high {
+            let mid = (low + high + 1) / 2
+            if width(String(characters[0..<mid]) + "…", font) <= maxWidth { low = mid } else { high = mid - 1 }
+        }
+        return low == 0 ? "" : String(characters[0..<low]) + "…"
     }
 
     /// 벌린 자간의 메타 라벨(11pt, fg3).

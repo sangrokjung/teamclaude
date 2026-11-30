@@ -167,6 +167,15 @@ enum FleetMonitorParse {
     static let maxTools = 64
     static let maxListItems = 32
     static let maxCount = 1_000_000_000_000_000
+    /// 화면에 오는 글자 칸의 길이 상한(경계에서 자른다 — 긴 값 하나가 그리기를 붙잡지 않게).
+    static let maxErrorLength = 80
+    static let maxNameLength = 40
+
+    /// 상한을 넘으면 앞부분 + "…"(결과 길이 = 상한).
+    static func capped(_ value: String, _ limit: Int) -> String {
+        guard value.count > limit, limit > 1 else { return value }
+        return String(value.prefix(limit - 1)) + "…"
+    }
 
     /// 불리언이 아닌, 정수 값을 가진 0 이상 상한 미만의 수.
     static func count(_ value: Any?) -> Int? {
@@ -189,10 +198,28 @@ enum FleetMonitorParse {
         return .value(value)
     }
 
-    private static func optionalString(_ row: [String: Any], _ key: String) -> Field<String> {
+    private static func optionalString(_ row: [String: Any], _ key: String, limit: Int = maxNameLength) -> Field<String> {
         guard let raw = row[key], !(raw is NSNull) else { return .value(nil) }
         guard let value = raw as? String else { return .invalid }
+        return .value(capped(value, limit))
+    }
+
+    /// 비어 있지 않은 필수 이름 칸(잘라서 돌려준다).
+    private static func name(_ row: [String: Any], _ key: String) -> String? {
+        guard let value = row[key] as? String, !value.isEmpty else { return nil }
+        return capped(value, maxNameLength)
+    }
+
+    private static func optionalTimestamp(_ row: [String: Any], _ key: String) -> Field<Date> {
+        guard let raw = row[key], !(raw is NSNull) else { return .value(nil) }
+        guard let value = timestamp(raw) else { return .invalid }
         return .value(value)
+    }
+
+    private static func optionalBool(_ row: [String: Any], _ key: String) -> Field<Bool> {
+        guard let raw = row[key], !(raw is NSNull) else { return .value(nil) }
+        guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return .invalid }
+        return .value(number.boolValue)
     }
 
     private static func optionalNumber(_ row: [String: Any], _ key: String, range: ClosedRange<Double>) -> Field<Double> {
@@ -238,10 +265,12 @@ enum FleetMonitorParse {
               let cacheRead = count(row["cache_read"]), let cacheCreate = count(row["cache_create"]),
               let total = count(row["total"]), let calls = count(row["calls"]),
               let state = (row["state"] as? String).flatMap(FleetToolState.init(rawValue:)),
-              case .value(let reasoning) = optionalCount(row, "reasoning") else { return nil }
+              case .value(let reasoning) = optionalCount(row, "reasoning"),
+              case .value(let lastUsed) = optionalTimestamp(row, "last_ts"),
+              case .value(let lastOkAt) = optionalTimestamp(row, "last_ok_at") else { return nil }
         return FleetToolUsage(tool: kind, input: input, output: output, cacheRead: cacheRead, cacheCreate: cacheCreate,
                               reasoning: reasoning, total: total, calls: calls,
-                              lastUsed: timestamp(row["last_ts"]), state: state, lastOkAt: timestamp(row["last_ok_at"]))
+                              lastUsed: lastUsed, state: state, lastOkAt: lastOkAt)
     }
 
     // MARK: /api/nas
@@ -249,6 +278,7 @@ enum FleetMonitorParse {
     /// schema는 JSON 정수 1만 받는다. 목록 원소가 하나라도 틀리면 전체를 거부한다
     /// (틀린 RAID 줄을 버리면 한쪽 빠진 배열이 정상으로 보일 수 있다). 모르는 키는 무시하고, 값 칸의 null은 "모름"이다.
     /// 필수는 schema·reachable뿐이다(수집기 원본 파일엔 generated_at·stale이 없다, dotclaude PR #1011).
+    /// 있는데 타입이 틀린 칸은(stale·reachable 포함) 전체를 거부한다 — 틀린 값을 "정상"으로 삼키지 않는다.
     static func nas(_ data: Data) -> Result<NasStatus, FleetFetchFailure> {
         let root: [String: Any]
         switch object(data) {
@@ -259,19 +289,18 @@ enum FleetMonitorParse {
         }
         guard root["schema"] != nil else { return .failure(.missingField) }
         guard CliStatusCodec.isInteger(root["schema"], equalTo: 1) else { return .failure(.corrupt) }
-        guard let reachable = root["reachable"] as? Bool else { return .failure(.missingField) }
-        let generated = timestamp(root["generated_at"])
-        if generated == nil, let raw = root["generated_at"], !(raw is NSNull) { return .failure(.corrupt) }
-        guard case .value(let error) = optionalString(root, "error"),
+        guard case .value(let reachableValue) = optionalBool(root, "reachable") else { return .failure(.corrupt) }
+        guard let reachable = reachableValue else { return .failure(.missingField) }
+        guard case .value(let generated) = optionalTimestamp(root, "generated_at"),
+              case .value(let collectedAt) = optionalTimestamp(root, "collected_at"),
+              case .value(let stale) = optionalBool(root, "stale"),
+              case .value(let error) = optionalString(root, "error", limit: maxErrorLength),
               case .value(let uptime) = optionalCount(root, "uptime_s") else { return .failure(.corrupt) }
-        let collectedRaw = root["collected_at"]
-        let collectedAt = timestamp(collectedRaw)
-        if collectedAt == nil, let collectedRaw, !(collectedRaw is NSNull) { return .failure(.corrupt) }
         guard let ssd = list(root["ssd"], device), let disks = list(root["disks"], device),
               let raid = list(root["raid"], raidRow), let volumes = list(root["volumes"], volume) else {
             return .failure(.corrupt)
         }
-        return .success(NasStatus(generatedAt: generated, collectedAt: collectedAt, stale: root["stale"] as? Bool ?? false,
+        return .success(NasStatus(generatedAt: generated, collectedAt: collectedAt, stale: stale ?? false,
                                   reachable: reachable, error: error, uptimeSeconds: uptime,
                                   ssd: ssd, disks: disks, raid: raid, volumes: volumes))
     }
@@ -290,7 +319,8 @@ enum FleetMonitorParse {
 
     private static func smart(_ raw: Any?) -> NasSmart? {
         guard let raw, !(raw is NSNull) else { return .unknown }
-        guard let row = raw as? [String: Any], let available = row["available"] as? Bool,
+        guard let row = raw as? [String: Any], case .value(let availableValue) = optionalBool(row, "available"),
+              let available = availableValue,
               case .value(let reason) = optionalString(row, "reason"),
               case .value(let health) = optionalString(row, "health"),
               health == nil || health == "passed" || health == "failed",
@@ -303,39 +333,38 @@ enum FleetMonitorParse {
     }
 
     private static func device(_ row: [String: Any]) -> NasDevice? {
-        guard let name = row["name"] as? String, !name.isEmpty,
+        guard let name = name(row, "name"),
               case .value(let model) = optionalString(row, "model"),
               case .value(let size) = optionalCount(row, "size_bytes"),
               case .value(let temp) = optionalNumber(row, "temp_c", range: -60...200),
               case .value(let state) = optionalString(row, "state"),
               let partitions = list(row["partitions"], partition),
-              let smart = smart(row["smart"]) else { return nil }
-        let rotational = row["rotational"] as? Bool
-        if rotational == nil, let raw = row["rotational"], !(raw is NSNull) { return nil }
+              let smart = smart(row["smart"]),
+              case .value(let rotational) = optionalBool(row, "rotational") else { return nil }
         return NasDevice(name: name, model: model ?? "", sizeBytes: size, tempC: temp, state: state,
                          rotational: rotational, partitions: partitions, smart: smart)
     }
 
     private static func partition(_ row: [String: Any]) -> NasPartition? {
-        guard let mount = row["mount"] as? String, !mount.isEmpty,
+        guard let mount = name(row, "mount"),
               let size = count(row["size_bytes"]), let used = count(row["used_bytes"]), used <= size else { return nil }
         return NasPartition(mount: mount, sizeBytes: size, usedBytes: used)
     }
 
     private static func raidRow(_ row: [String: Any]) -> NasRaid? {
-        guard let name = row["name"] as? String, !name.isEmpty,
-              let level = row["level"] as? String,
+        guard let name = name(row, "name"),
+              let levelRaw = row["level"] as? String,
               let total = count(row["members_total"]), let up = count(row["members_up"]), up <= total,
               let state = (row["state"] as? String).flatMap(NasRaidState.init(rawValue:)),
               case .value(let progress) = optionalNumber(row, "progress_pct", range: 0...100),
               case .value(let eta) = optionalNumber(row, "eta_min", range: 0...10_000_000),
               case .value(let speed) = optionalCount(row, "speed_kbs") else { return nil }
-        return NasRaid(name: name, level: level, membersTotal: total, membersUp: up, state: state,
+        return NasRaid(name: name, level: capped(levelRaw, maxNameLength), membersTotal: total, membersUp: up, state: state,
                        progressPercent: progress, etaMinutes: eta, speedKBs: speed)
     }
 
     private static func volume(_ row: [String: Any]) -> NasVolume? {
-        guard let mount = row["mount"] as? String, !mount.isEmpty,
+        guard let mount = name(row, "mount"),
               let size = count(row["size_bytes"]), size > 0, let used = count(row["used_bytes"]), used <= size else { return nil }
         return NasVolume(mount: mount, sizeBytes: size, usedBytes: used)
     }

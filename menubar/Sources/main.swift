@@ -5135,9 +5135,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 본체 수집 결과(~/.claude/cache/fleet-cli.json). 파일이 없으면 nil(이 맥 한 줄).
     var currentCliFleetReport: CliFleetReport?
     /// 본체 대시보드 값(도구별 토큰·나스). nil이면 설정이 없어 CLI 탭의 두 섹션을 숨긴다.
-    var currentFleetMonitor: FleetMonitorState?
-    var fleetMonitorClient: FleetMonitorClient?
-    var isFetchingFleetMonitor = false
+    var currentFleetMonitor: FleetMonitorState? { fleetMonitorPoller.state }
+    let fleetMonitorPoller = FleetMonitorPoller()
     var fleetMonitorTimer: Timer?
     /// 패널 링크(~/.config/cc-menubar/links.json). 없거나 틀리면 빈 목록이라 버튼이 숨는다.
     var currentLinks: [DashboardLink] = []
@@ -6105,43 +6104,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 본체 대시보드(도구별 토큰·나스)
 
-    /// 설정 파일(~/.config/cc-menubar/fleet-monitor.json 또는 env)을 백그라운드에서 읽고, 있으면 두 엔드포인트를 묻는다.
-    /// 설정이 없어지면 클라이언트를 버리고 섹션을 숨긴다. 주소가 바뀌면 앞선 값을 버린다(다른 대시보드의 값이 섞이지 않게).
+    /// 설정을 읽고 두 엔드포인트를 묻는다(FleetMonitorPoller). 결과가 오면 패널 갱신을 예약한다.
     func loadFleetMonitorInBackground() {
-        guard !isFetchingFleetMonitor else { return }
-        isFetchingFleetMonitor = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let base = FleetMonitorConfig.load()
-            DispatchQueue.main.async {
+        if fleetMonitorPoller.onChange == nil {
+            fleetMonitorPoller.onChange = { [weak self] in
                 guard let self else { return }
-                guard let base else {
-                    self.isFetchingFleetMonitor = false
-                    self.fleetMonitorClient?.invalidate()
-                    self.fleetMonitorClient = nil
-                    if self.currentFleetMonitor != nil {
-                        self.currentFleetMonitor = nil
-                        self.scheduleDashboardRefresh(reason: "loadFleetMonitorInBackground")
-                    }
-                    return
-                }
-                if self.fleetMonitorClient?.base != base {
-                    self.fleetMonitorClient?.invalidate()
-                    self.fleetMonitorClient = FleetMonitorClient(base: base)
-                    self.currentFleetMonitor = FleetMonitorState()
-                }
-                self.fleetMonitorClient?.fetch { [weak self] fetch in
-                    guard let self else { return }
-                    self.isFetchingFleetMonitor = false
-                    guard self.fleetMonitorClient?.base == base else { return }
-                    var state = self.currentFleetMonitor ?? FleetMonitorState()
-                    state.apply(tools: fetch.tools, nas: fetch.nas, now: Date())
-                    self.currentFleetMonitor = state
-                    print("FLEET-MONITOR: tools=\(state.toolsFailure?.rawValue ?? "ok") nas=\(state.nasFailure?.rawValue ?? "ok")")
-                    fflush(stdout)
-                    self.scheduleDashboardRefresh(reason: "loadFleetMonitorInBackground")
-                }
+                let state = self.fleetMonitorPoller.state
+                print("FLEET-MONITOR: \(state == nil ? "off" : "tools=\(state?.toolsFailure?.rawValue ?? "ok") nas=\(state?.nasFailure?.rawValue ?? "ok")")")
+                fflush(stdout)
+                self.scheduleDashboardRefresh(reason: "loadFleetMonitorInBackground")
             }
         }
+        fleetMonitorPoller.poll()
     }
 
     // MARK: CLI 탭 머신 표(Grok·agy)
@@ -8055,41 +8029,18 @@ if let dashIndex = CommandLine.arguments.firstIndex(of: "--dashboard-snapshot") 
     ))
     view.cliTable = cliTable
     view.links = links
-    // 본체 대시보드 값: 응답 모양 그대로 실제 파서로 읽는다. tokensError·nasError(실패 종류)를 주면 그 실패를 그린다
-    // (okAgeSeconds를 함께 주면 그만큼 앞선 성공 값 위에 실패를 얹어 "N분 전 값"을 그린다).
+    // 본체 대시보드 값: 응답 모양 그대로 실제 파서로 읽는다(FleetMonitorState.fixture, 명시한 오류가 항상 우선).
     if let raw = fixture["fleetMonitor"] {
         guard let monitor = raw as? [String: Any] else {
             fputs("DASHBOARD-SNAPSHOT: fleetMonitor 픽스처 해석 실패 \(fixturePath)\n", stderr)
             exit(1)
         }
-        func body<T>(_ key: String, _ parse: (Data) -> Result<T, FleetFetchFailure>) -> Result<T, FleetFetchFailure>? {
-            guard let raw = monitor[key] else { return nil }
-            let data = (raw as? String).map { Data($0.utf8) } ?? ((try? JSONSerialization.data(withJSONObject: raw)) ?? Data())
-            return parse(data)
+        switch FleetMonitorState.fixture(monitor, now: Date()) {
+        case .success(let state): view.fleetMonitor = state
+        case .failure(let error):
+            fputs("DASHBOARD-SNAPSHOT: \(error.message) \(fixturePath)\n", stderr)
+            exit(1)
         }
-        func failure(_ key: String) -> FleetFetchFailure? {
-            guard let name = monitor[key] as? String else { return nil }
-            guard let value = FleetFetchFailure(rawValue: name) else {
-                fputs("DASHBOARD-SNAPSHOT: fleetMonitor.\(key) 모르는 값 \(name)\n", stderr)
-                exit(1)
-            }
-            return value
-        }
-        let now = Date()
-        let okAge = (monitor["okAgeSeconds"] as? NSNumber)?.doubleValue ?? 0
-        let tools = body("tokens", FleetMonitorParse.tools)
-        let nas = body("nas", FleetMonitorParse.nas)
-        var state = FleetMonitorState()
-        if okAge > 0 {
-            // 앞선 성공 값 위에 지금의 실패를 얹는다.
-            state.apply(tools: tools ?? .failure(.unreachable), nas: nas ?? .failure(.unreachable), now: now.addingTimeInterval(-okAge))
-            state.apply(tools: failure("tokensError").map { .failure($0) } ?? tools ?? .failure(.unreachable),
-                        nas: failure("nasError").map { .failure($0) } ?? nas ?? .failure(.unreachable), now: now)
-        } else {
-            state.apply(tools: tools ?? .failure(failure("tokensError") ?? .unreachable),
-                        nas: nas ?? .failure(failure("nasError") ?? .unreachable), now: now)
-        }
-        view.fleetMonitor = state
     }
     // 모델 탭: 픽스처의 "modelUsage"(수집기 JSON 모양)를 실제 파서로 읽는다. 없으면 "수집 전" 안내.
     view.modelUsage = (fixture["modelUsage"] as? [String: Any]).flatMap { raw in

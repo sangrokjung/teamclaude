@@ -1181,7 +1181,11 @@ enum L10n {
     static var nasOk: String { t("정상", "OK") }
     static var nasRebuilding: String { t("RAID 복제 중", "RAID rebuilding") }
     static var nasDegraded: String { t("RAID 한쪽 빠짐", "RAID degraded") }
-    static func nasStale(_ age: String) -> String { t("갱신 지연 \(age)", "Stale \(age)") }
+    static var nasUnknown: String { t("상태 모름", "Status unknown") }
+    static var nasUnknownSummary: String { t("나스 상태 모름", "NAS status unknown") }
+    static func fleetToolsSubtotal(known: Int, of total: Int, value: String) -> String {
+        t("확인된 \(known)/\(total)개 도구 소계 \(value)", "Subtotal of \(known)/\(total) tools \(value)")
+    }
     static var nasUnreachable: String { t("나스 연결 안 됨", "NAS unreachable") }
     static var nasNoSnapshot: String { t("나스 수집 기록 없음", "No NAS snapshot yet") }
     static func nasNoAnswer(_ kind: String) -> String { t("나스 응답 없음 · \(kind)", "NAS did not answer · \(kind)") }

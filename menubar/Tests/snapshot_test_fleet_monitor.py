@@ -136,7 +136,7 @@ class FleetMonitorSnapshotTests(unittest.TestCase):
         result, joined, _ = self.render(data)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("대시보드 연결 안 됨 · 응답 손상", joined)
-        self.assertIn("갱신 지연 25분", joined)
+        self.assertIn("갱신 지연 · 25분 전 값", joined)
 
     def test_collector_error_is_written_out(self):
         # 수집기 원본 모양(generated_at·stale 없음)과 필수 조회 하나 실패(reachable=true, error="query_failed:raid").
@@ -161,7 +161,7 @@ class FleetMonitorSnapshotTests(unittest.TestCase):
         result, joined, _ = self.render(data)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("대시보드 연결 안 됨 · 응답 없음 · 5분 전 값", joined)
-        self.assertIn("연결 안 됨 · 5분 전 값", joined)
+        self.assertGreaterEqual(joined.count("연결 안 됨 · 응답 없음 · 5분 전 값"), 2, "tools notice and NAS word both give the reason and the age")
         self.assertIn("Claude Code", joined, "earlier values stay, dimmed")
 
     def test_hidden_without_config(self):

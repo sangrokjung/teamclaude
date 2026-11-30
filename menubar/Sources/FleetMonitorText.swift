@@ -161,7 +161,16 @@ func fleetToolsSummary(_ state: FleetMonitorState) -> String {
         let (added, overflow) = total.addingReportingOverflow(tool.total)
         return overflow ? Int.max : added
     }
-    let total = L10n.fleetTodayTotal(fleetCompactCount(sum))
+    // 빠졌거나 해석하지 못한 도구는 0이 아니다. 하나도 없으면 합계를 숨기고, 일부면 "확인된 N/4개 도구 소계"다.
+    let expected = FleetToolKind.allCases.count
+    let total: String
+    if tools.isEmpty {
+        total = L10n.fleetToolMissing
+    } else if tools.count < expected {
+        total = L10n.fleetToolsSubtotal(known: tools.count, of: expected, value: fleetCompactCount(sum))
+    } else {
+        total = L10n.fleetTodayTotal(fleetCompactCount(sum))
+    }
     return state.toolsFailure == nil ? total : "\(total) · \(L10n.fleetDisconnectedShort)"
 }
 
@@ -247,6 +256,68 @@ private func raidRank(_ raid: NasRaid) -> Int {
     }
 }
 
+/// 수집 시각이 이보다 오래되면 서버 stale 신호가 없어도 묵은 값으로 본다(수집기 원본에는 stale 칸이 없다).
+let nasStaleAfterSeconds = 600
+
+/// 묵은 값이면 그 나이("25분"), 아니면 nil. 서버 stale과 collected_at 경과를 둘 다 본다.
+func nasStaleAge(_ nas: NasStatus, now: Date) -> String? {
+    let age = nas.collectedAt.map { fleetSecondsSince($0, now: now) }
+    guard nas.stale || (age ?? 0) > nasStaleAfterSeconds else { return nil }
+    return age.map { L10n.duration(seconds: $0) } ?? ""
+}
+
+/// 앞선 값을 보이는 중의 상태 글자: "연결 안 됨 · <이유> · N분 전 값".
+private func nasCachedFailureWord(_ failure: FleetFetchFailure, okAt: Date?, now: Date) -> String {
+    var parts = [L10n.fleetDisconnectedShort, fleetFailureReason(failure, nas: true)]
+    if let okAt { parts.append(L10n.fleetValueAge(L10n.duration(seconds: fleetSecondsSince(okAt, now: now)))) }
+    return parts.joined(separator: " · ")
+}
+
+/// 관측한 것이 하나라도 있는가. reachable=true여도 목록이 모두 비었으면 건강을 말할 수 없다.
+private func nasObserved(_ nas: NasStatus) -> Bool {
+    !(nas.ssd.isEmpty && nas.disks.isEmpty && nas.raid.isEmpty && nas.volumes.isEmpty)
+}
+
+/// 한 줄 요약: 가장 나쁜 RAID · SSD 최고 온도 · 첫 볼륨 사용량.
+private func nasSummaryLine(_ nas: NasStatus) -> String {
+    guard nasObserved(nas) else { return L10n.nasUnknownSummary }
+    var parts: [String] = []
+    if let worst = nas.raid.min(by: { raidRank($0) < raidRank($1) }) { parts.append(nasRaidSummary(worst)) }
+    if let hottest = nas.ssd.compactMap(\.tempC).max() { parts.append(L10n.nasSsdTemp(nasTemp(hottest))) }
+    if let volume = nas.volumes.first { parts.append(fleetBytesPair(used: volume.usedBytes, size: volume.sizeBytes)) }
+    return parts.isEmpty ? L10n.nasUnknownSummary : parts.joined(separator: " · ")
+}
+
+/// 상태 글자: 대시보드 끊김 > 관측 없음 > RAID 한쪽 빠짐 > SMART 이상 > 일부 조회 실패 > 갱신 지연 > 복제 중 > 정상.
+private func nasStatusWord(_ nas: NasStatus, _ state: FleetMonitorState, staleAge: String?, now: Date) -> (String, PanelTone) {
+    if let failure = state.nasFailure { return (nasCachedFailureWord(failure, okAt: state.nasOkAt, now: now), .wait) }
+    if !nasObserved(nas) { return (L10n.nasUnknown, .off) }
+    let devices = nas.ssd + nas.disks
+    if nas.raid.contains(where: { $0.state == .degraded }) { return (L10n.nasDegraded, .error) }
+    if devices.contains(where: { $0.smart.available && $0.smart.health == "failed" }) { return (L10n.nasSmartFailed, .error) }
+    if nas.error != nil { return (L10n.nasPartialFailure, .wait) }
+    if let staleAge {
+        return (staleAge.isEmpty ? L10n.fleetToolStale : "\(L10n.fleetToolStale) · \(L10n.fleetValueAge(staleAge))", .wait)
+    }
+    if nas.raid.contains(where: { $0.state == .rebuilding }) { return (L10n.nasRebuilding, .wait) }
+    return (L10n.nasOk, .ready)
+}
+
+private func nasDetails(_ nas: NasStatus, collected: String?) -> [String] {
+    var details = nas.raid.map(nasRaidDetail)
+    details += nas.ssd.map { nasDeviceDetail($0, hdd: false) }
+    details += nas.disks.map { nasDeviceDetail($0, hdd: true) }
+    details += nas.volumes.map { volume in
+        let percent = fleetPercent(used: volume.usedBytes, size: volume.sizeBytes)
+        return "\(volume.mount) · \(fleetBytesPair(used: volume.usedBytes, size: volume.sizeBytes)) (\(percent)%)"
+    }
+    var footer: [String] = []
+    if let collected { footer.append(collected) }
+    if let uptime = nas.uptimeSeconds { footer.append(L10n.nasUptime(L10n.duration(seconds: uptime))) }
+    if !footer.isEmpty { details.append(footer.joined(separator: " · ")) }
+    return details
+}
+
 func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
     guard let nas = state.nas else {
         if let failure = state.nasFailure {
@@ -260,64 +331,26 @@ func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
 
     guard nas.reachable else {
         let summary = nas.error == "no_snapshot" ? L10n.nasNoSnapshot : L10n.nasNoAnswer(nas.error ?? StatusVocabulary.none)
-        var word = L10n.nasUnreachable
-        var tone = PanelTone.error
-        if state.nasFailure != nil, let okAt = state.nasOkAt {
-            word = "\(L10n.fleetDisconnectedShort) · \(L10n.fleetValueAge(L10n.duration(seconds: fleetSecondsSince(okAt, now: now))))"
-            tone = .wait
-        }
+        let (word, tone): (String, PanelTone) = state.nasFailure.map { (nasCachedFailureWord($0, okAt: state.nasOkAt, now: now), .wait) }
+            ?? (L10n.nasUnreachable, .error)
         return NasPresentation(summary: summary, word: word, tone: tone, note: collected ?? "", details: [], dimmed: state.nasFailure != nil)
     }
 
-    // 한 줄 요약: 가장 나쁜 RAID · SSD 최고 온도 · 첫 볼륨 사용량.
-    var parts: [String] = []
-    let worstRaid = nas.raid.min { raidRank($0) < raidRank($1) }
-    if let worstRaid { parts.append(nasRaidSummary(worstRaid)) }
-    if let hottest = nas.ssd.compactMap(\.tempC).max() { parts.append(L10n.nasSsdTemp(nasTemp(hottest))) }
-    if let volume = nas.volumes.first { parts.append(fleetBytesPair(used: volume.usedBytes, size: volume.sizeBytes)) }
-    let summary = parts.isEmpty ? L10n.nasOk : parts.joined(separator: " · ")
-
-    // 상태 글자: 대시보드 끊김 > RAID 한쪽 빠짐 > SMART 이상 > 일부 조회 실패(error="query_failed:<이름>") > 갱신 지연 > 복제 중 > 정상.
-    let devices = nas.ssd + nas.disks
-    let word: String
-    let tone: PanelTone
-    if state.nasFailure != nil, let okAt = state.nasOkAt {
-        word = "\(L10n.fleetDisconnectedShort) · \(L10n.fleetValueAge(L10n.duration(seconds: fleetSecondsSince(okAt, now: now))))"
-        tone = .wait
-    } else if nas.raid.contains(where: { $0.state == .degraded }) {
-        word = L10n.nasDegraded; tone = .error
-    } else if devices.contains(where: { $0.smart.available && $0.smart.health == "failed" }) {
-        word = L10n.nasSmartFailed; tone = .error
-    } else if nas.error != nil {
-        word = L10n.nasPartialFailure; tone = .wait
-    } else if nas.stale {
-        let minutes = nas.collectedAt.map { L10n.duration(seconds: fleetSecondsSince($0, now: now)) }
-        word = minutes.map(L10n.nasStale) ?? L10n.fleetToolStale; tone = .wait
-    } else if nas.raid.contains(where: { $0.state == .rebuilding }) {
-        word = L10n.nasRebuilding; tone = .wait
-    } else {
-        word = L10n.nasOk; tone = .ready
-    }
-
+    let staleAge = nasStaleAge(nas, now: now)
+    let (word, tone) = nasStatusWord(nas, state, staleAge: staleAge, now: now)
     var note: [String] = []
+    // 묵은 값인데 상태 글자가 그 사실을 말하지 않으면(RAID 한쪽 빠짐 등) 부가 설명 맨 앞에 나이를 둔다.
+    if let staleAge, !staleAge.isEmpty, !word.hasPrefix(L10n.fleetToolStale), state.nasFailure == nil {
+        note.append(L10n.fleetValueAge(staleAge))
+    }
     if let error = nas.error { note.append(nasErrorText(error)) }
-    if devices.contains(where: { !$0.smart.available && $0.smart.reason == "needs_root" }) { note.append(L10n.nasSmartNeedsRoot) }
+    if (nas.ssd + nas.disks).contains(where: { !$0.smart.available && $0.smart.reason == "needs_root" }) {
+        note.append(L10n.nasSmartNeedsRoot)
+    }
     if let collected { note.append(collected) }
 
-    var details = nas.raid.map(nasRaidDetail)
-    details += nas.ssd.map { nasDeviceDetail($0, hdd: false) }
-    details += nas.disks.map { nasDeviceDetail($0, hdd: true) }
-    details += nas.volumes.map { volume in
-        let percent = fleetPercent(used: volume.usedBytes, size: volume.sizeBytes)
-        return "\(volume.mount) · \(fleetBytesPair(used: volume.usedBytes, size: volume.sizeBytes)) (\(percent)%)"
-    }
-    var footer: [String] = []
-    if let collected { footer.append(collected) }
-    if let uptime = nas.uptimeSeconds { footer.append(L10n.nasUptime(L10n.duration(seconds: uptime))) }
-    if !footer.isEmpty { details.append(footer.joined(separator: " · ")) }
-
-    return NasPresentation(summary: summary, word: word, tone: tone, note: note.joined(separator: " · "),
-                           details: details, dimmed: nas.stale || state.nasFailure != nil)
+    return NasPresentation(summary: nasSummaryLine(nas), word: word, tone: tone, note: note.joined(separator: " · "),
+                           details: nasDetails(nas, collected: collected), dimmed: staleAge != nil || state.nasFailure != nil)
 }
 
 /// 나스 섹션 머리 오른쪽 요약 = 상태 글자.
