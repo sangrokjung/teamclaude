@@ -1,0 +1,291 @@
+import Foundation
+
+// 본체 대시보드 값(FleetMonitor.swift)을 화면 문구로 바꾼다. 그리기는 FleetMonitorView.swift가 한다.
+// 상태는 색만으로 나누지 않는다: 정상이 아닌 줄에는 언제나 글자(기록 없음·갱신 지연·연결 안 됨 등)가 붙는다.
+
+/// 1.2K·340K·12.3M·1.4B. 100 미만은 소수 한 자리(".0"은 뗀다).
+func fleetCompactCount(_ value: Int) -> String {
+    let units: [(Double, String)] = [(1_000_000_000_000, "T"), (1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")]
+    let number = Double(value)
+    for (index, (scale, suffix)) in units.enumerated() where number >= scale {
+        let scaled = number / scale
+        let text = scaled < 100 ? String(format: "%.1f", scaled) : String(format: "%.0f", scaled)
+        // 반올림으로 1000이 되면 한 단위 올린다(999,960 → 1.0M).
+        if Double(text) ?? 0 >= 1000, index > 0 {
+            let up = units[index - 1]
+            return trimZero(String(format: "%.1f", number / up.0)) + up.1
+        }
+        return trimZero(text) + suffix
+    }
+    return "\(max(0, value))"
+}
+
+private func trimZero(_ text: String) -> String {
+    text.hasSuffix(".0") ? String(text.dropLast(2)) : text
+}
+
+/// 바이트 → "1.3/14.6TB"의 한 칸. 1024 기준(df -h와 같은 값)이고 단위는 큰 쪽에 맞춘다.
+private func fleetByteValue(_ bytes: Int, scale: Double) -> String {
+    let value = Double(bytes) / scale
+    return trimZero(value < 100 ? String(format: "%.1f", value) : String(format: "%.0f", value))
+}
+
+private func fleetByteScale(_ bytes: Int) -> (Double, String) {
+    let tib = 1_099_511_627_776.0
+    let gib = 1_073_741_824.0
+    return Double(bytes) >= tib ? (tib, "TB") : (gib, "GB")
+}
+
+func fleetBytesPair(used: Int, size: Int) -> String {
+    let (scale, unit) = fleetByteScale(size)
+    return "\(fleetByteValue(used, scale: scale))/\(fleetByteValue(size, scale: scale))\(unit)"
+}
+
+func fleetBytes(_ bytes: Int) -> String {
+    let (scale, unit) = fleetByteScale(bytes)
+    return fleetByteValue(bytes, scale: scale) + unit
+}
+
+private let fleetClockFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "M/d HH:mm"
+    return formatter
+}()
+
+private func fleetAgo(_ date: Date, now: Date) -> String {
+    L10n.ago(L10n.duration(seconds: max(0, Int(now.timeIntervalSince(date)))))
+}
+
+/// 남은 분 → "약 15시간"·"약 45분". 2시간 이상은 시간 단위로 반올림한다.
+func fleetApproxMinutes(_ minutes: Double) -> String {
+    let rounded = minutes >= 120 ? Int((minutes / 60).rounded()) * 3600 : Int(minutes.rounded()) * 60
+    return L10n.fleetApprox(L10n.duration(seconds: max(60, rounded)))
+}
+
+func fleetFailureReason(_ failure: FleetFetchFailure, nas: Bool) -> String {
+    switch failure {
+    case .unreachable: return L10n.fleetFailureUnreachable
+    case .timeout: return L10n.fleetFailureTimeout
+    case .httpStatus: return L10n.fleetFailureHTTP
+    case .tooLarge: return L10n.fleetFailureTooLarge
+    case .corrupt: return L10n.fleetFailureCorrupt
+    case .missingField: return nas ? L10n.fleetFailureMissingNas : L10n.fleetFailureMissingTools
+    }
+}
+
+// MARK: - 도구별 토큰
+
+struct FleetToolRow: Equatable {
+    var name: String
+    var total: String
+    var breakdown: String
+    var meta: String
+    /// 정상이 아닐 때의 상태 글자. 정상이면 nil.
+    var word: String?
+    var tone: PanelTone
+    /// 대시보드 조회가 실패해 앞선 값을 보이는 중.
+    var dimmed: Bool
+}
+
+struct FleetNotice: Equatable {
+    var text: String
+    var tone: PanelTone
+}
+
+/// 값이 한 번이라도 왔으면 네 줄(빠진 도구는 "값 없음"), 아니면 빈 목록(머리 안내만 그린다).
+func fleetToolRows(_ state: FleetMonitorState, now: Date) -> [FleetToolRow] {
+    guard let tools = state.tools else { return [] }
+    let dimmed = state.toolsFailure != nil
+    return FleetToolKind.allCases.map { kind in
+        guard let usage = tools.first(where: { $0.tool == kind }) else {
+            return FleetToolRow(name: kind.displayName, total: StatusVocabulary.none, breakdown: "", meta: "",
+                                word: L10n.fleetToolMissing, tone: .off, dimmed: dimmed)
+        }
+        var breakdown = L10n.fleetBreakdown(input: fleetCompactCount(usage.input), output: fleetCompactCount(usage.output),
+                                            cacheRead: fleetCompactCount(usage.cacheRead), cacheWrite: fleetCompactCount(usage.cacheCreate))
+        if let reasoning = usage.reasoning { breakdown += " · " + L10n.fleetReasoning(fleetCompactCount(reasoning)) }
+        var meta: [String] = []
+        if let last = usage.lastUsed { meta.append(L10n.fleetLastUsed(fleetAgo(last, now: now))) }
+        meta.append(L10n.fleetCalls(usage.calls))
+        let (word, tone): (String?, PanelTone) = {
+            switch usage.state {
+            case .ok: return (nil, .ready)
+            case .unset: return (L10n.fleetToolUnset, .off)
+            case .error: return (L10n.fleetToolError, .error)
+            case .stale: return (L10n.fleetToolStale, .wait)
+            }
+        }()
+        return FleetToolRow(name: kind.displayName, total: fleetCompactCount(usage.total), breakdown: breakdown,
+                            meta: meta.joined(separator: " · "), word: word, tone: tone, dimmed: dimmed)
+    }
+}
+
+/// 도구 표 위의 한 줄. 조회가 정상이면 nil.
+func fleetToolsNotice(_ state: FleetMonitorState, now: Date) -> FleetNotice? {
+    guard let failure = state.toolsFailure else { return nil }
+    var parts = [L10n.fleetDisconnected, fleetFailureReason(failure, nas: false)]
+    if state.tools != nil, let okAt = state.toolsOkAt {
+        parts.append(L10n.fleetValueAge(L10n.duration(seconds: max(0, Int(now.timeIntervalSince(okAt))))))
+    }
+    return FleetNotice(text: parts.joined(separator: " · "), tone: .wait)
+}
+
+/// 섹션 머리 오른쪽 요약.
+func fleetToolsSummary(_ state: FleetMonitorState) -> String {
+    guard let tools = state.tools else {
+        return state.checkedAt == nil ? StatusVocabulary.checking : L10n.fleetDisconnectedShort
+    }
+    let total = L10n.fleetTodayTotal(fleetCompactCount(tools.reduce(0) { $0 + $1.total }))
+    return state.toolsFailure == nil ? total : "\(total) · \(L10n.fleetDisconnectedShort)"
+}
+
+// MARK: - 나스
+
+struct NasPresentation: Equatable {
+    /// 한 줄 요약("RAID 복제 6.2% · 약 15시간 · SSD 43℃ · 1.3/14.6TB").
+    var summary: String
+    /// 상태 글자(정상·RAID 복제 중·갱신 지연 N분·연결 안 됨 …).
+    var word: String
+    var tone: PanelTone
+    /// 상태 글자 뒤 부가 설명(SMART 권한 없음 · 수집 시각).
+    var note: String
+    /// 펼쳤을 때의 줄.
+    var details: [String]
+    /// 값이 묵었거나 앞선 값이다.
+    var dimmed: Bool
+}
+
+private func nasTemp(_ value: Double) -> String { L10n.fleetTemp(Int(value.rounded())) }
+
+private func nasSmartText(_ smart: NasSmart) -> String {
+    if smart.available {
+        switch smart.health {
+        case "failed": return L10n.nasSmartFailed
+        case "passed":
+            return smart.percentageUsed.map { "\(L10n.nasSmartPassed) · \(L10n.nasSmartWear($0))" } ?? L10n.nasSmartPassed
+        default: return L10n.nasSmartUnknown
+        }
+    }
+    switch smart.reason {
+    case "needs_root": return L10n.nasSmartNeedsRoot
+    case .some(let reason): return L10n.nasSmartUnreadable(reason)
+    case .none: return L10n.nasSmartUnknown
+    }
+}
+
+private func nasRaidSummary(_ raid: NasRaid) -> String {
+    switch raid.state {
+    case .rebuilding:
+        var text = L10n.nasRaidRebuild(raid.progressPercent.map { String(format: "%.1f%%", $0) } ?? StatusVocabulary.none)
+        if let eta = raid.etaMinutes { text += " · " + fleetApproxMinutes(eta) }
+        return text
+    case .degraded: return L10n.nasRaidPartial(up: raid.membersUp, total: raid.membersTotal)
+    case .ok: return L10n.nasRaidOk(up: raid.membersUp, total: raid.membersTotal)
+    }
+}
+
+private func nasRaidDetail(_ raid: NasRaid) -> String {
+    var parts = ["\(raid.name) \(raid.level.uppercased())"]
+    switch raid.state {
+    case .rebuilding:
+        parts.append(L10n.nasDetailRebuilding(raid.progressPercent.map { String(format: "%.1f%%", $0) } ?? StatusVocabulary.none))
+        if let eta = raid.etaMinutes { parts.append(fleetApproxMinutes(eta)) }
+        if let speed = raid.speedKBs { parts.append("\(Int((Double(speed) / 1024).rounded()))MB/s") }
+    case .degraded: parts.append(L10n.nasDetailDegraded)
+    case .ok: parts.append(L10n.nasOk)
+    }
+    parts.append(L10n.nasMembersUp(up: raid.membersUp, total: raid.membersTotal))
+    return parts.joined(separator: " · ")
+}
+
+private func nasDeviceDetail(_ device: NasDevice, hdd: Bool) -> String {
+    var parts = [hdd ? L10n.nasHdd(device.name) : "SSD \(device.name)"]
+    if let size = device.sizeBytes { parts.append(fleetBytes(size)) }
+    parts.append(device.tempC.map(nasTemp) ?? L10n.nasTempUnknown)
+    parts.append(nasSmartText(device.smart))
+    return parts.joined(separator: " · ")
+}
+
+private func raidRank(_ raid: NasRaid) -> Int {
+    switch raid.state {
+    case .degraded: return 0
+    case .rebuilding: return 1
+    case .ok: return 2
+    }
+}
+
+func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
+    guard let nas = state.nas else {
+        if let failure = state.nasFailure {
+            return NasPresentation(summary: "\(L10n.fleetDisconnected) · \(fleetFailureReason(failure, nas: true))",
+                                   word: L10n.fleetDisconnectedShort, tone: .wait, note: "", details: [], dimmed: false)
+        }
+        return NasPresentation(summary: StatusVocabulary.checking, word: StatusVocabulary.checking, tone: .off,
+                               note: "", details: [], dimmed: false)
+    }
+    let collected = nas.collectedAt.map { L10n.nasCollected(fleetClockFormatter.string(from: $0)) }
+
+    guard nas.reachable else {
+        let summary = nas.error == "no_snapshot" ? L10n.nasNoSnapshot : L10n.nasNoAnswer(nas.error ?? StatusVocabulary.none)
+        var word = L10n.nasUnreachable
+        var tone = PanelTone.error
+        if state.nasFailure != nil, let okAt = state.nasOkAt {
+            word = "\(L10n.fleetDisconnectedShort) · \(L10n.fleetValueAge(L10n.duration(seconds: max(0, Int(now.timeIntervalSince(okAt))))))"
+            tone = .wait
+        }
+        return NasPresentation(summary: summary, word: word, tone: tone, note: collected ?? "", details: [], dimmed: state.nasFailure != nil)
+    }
+
+    // 한 줄 요약: 가장 나쁜 RAID · SSD 최고 온도 · 첫 볼륨 사용량.
+    var parts: [String] = []
+    let worstRaid = nas.raid.min { raidRank($0) < raidRank($1) }
+    if let worstRaid { parts.append(nasRaidSummary(worstRaid)) }
+    if let hottest = nas.ssd.compactMap(\.tempC).max() { parts.append(L10n.nasSsdTemp(nasTemp(hottest))) }
+    if let volume = nas.volumes.first { parts.append(fleetBytesPair(used: volume.usedBytes, size: volume.sizeBytes)) }
+    let summary = parts.isEmpty ? L10n.nasOk : parts.joined(separator: " · ")
+
+    // 상태 글자: 대시보드 끊김 > RAID 한쪽 빠짐 > SMART 이상 > 갱신 지연 > 복제 중 > 정상.
+    let devices = nas.ssd + nas.disks
+    let word: String
+    let tone: PanelTone
+    if state.nasFailure != nil, let okAt = state.nasOkAt {
+        word = "\(L10n.fleetDisconnectedShort) · \(L10n.fleetValueAge(L10n.duration(seconds: max(0, Int(now.timeIntervalSince(okAt))))))"
+        tone = .wait
+    } else if nas.raid.contains(where: { $0.state == .degraded }) {
+        word = L10n.nasDegraded; tone = .error
+    } else if devices.contains(where: { $0.smart.available && $0.smart.health == "failed" }) {
+        word = L10n.nasSmartFailed; tone = .error
+    } else if nas.stale {
+        let minutes = nas.collectedAt.map { L10n.duration(seconds: max(0, Int(now.timeIntervalSince($0)))) }
+        word = minutes.map(L10n.nasStale) ?? L10n.fleetToolStale; tone = .wait
+    } else if nas.raid.contains(where: { $0.state == .rebuilding }) {
+        word = L10n.nasRebuilding; tone = .wait
+    } else {
+        word = L10n.nasOk; tone = .ready
+    }
+
+    var note: [String] = []
+    if devices.contains(where: { !$0.smart.available && $0.smart.reason == "needs_root" }) { note.append(L10n.nasSmartNeedsRoot) }
+    if let collected { note.append(collected) }
+
+    var details = nas.raid.map(nasRaidDetail)
+    details += nas.ssd.map { nasDeviceDetail($0, hdd: false) }
+    details += nas.disks.map { nasDeviceDetail($0, hdd: true) }
+    details += nas.volumes.map { volume in
+        let percent = Int((Double(volume.usedBytes) / Double(volume.sizeBytes) * 100).rounded())
+        return "\(volume.mount) · \(fleetBytesPair(used: volume.usedBytes, size: volume.sizeBytes)) (\(percent)%)"
+    }
+    var footer: [String] = []
+    if let collected { footer.append(collected) }
+    if let uptime = nas.uptimeSeconds { footer.append(L10n.nasUptime(L10n.duration(seconds: uptime))) }
+    if !footer.isEmpty { details.append(footer.joined(separator: " · ")) }
+
+    return NasPresentation(summary: summary, word: word, tone: tone, note: note.joined(separator: " · "),
+                           details: details, dimmed: nas.stale || state.nasFailure != nil)
+}
+
+/// 나스 섹션 머리 오른쪽 요약 = 상태 글자.
+func fleetNasSummary(_ state: FleetMonitorState, now: Date = Date()) -> String {
+    nasPresentation(state, now: now).word
+}

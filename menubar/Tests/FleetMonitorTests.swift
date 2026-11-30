@@ -183,7 +183,7 @@ struct FleetMonitorTests {
         for word in ["md1", "RAID1", "1/2", "264MB/s", "nvme0n1", "43℃", "sda", "온도 모름", "SMART 권한 없음", "/volume1", "9%"] {
             precondition(details.contains(word), "detail missing \(word): \(details)")
         }
-        precondition(!details.contains("YSO128") || true)
+        precondition(!details.contains("YSO128"), "model names stay out of the panel")
 
         var stale = FleetMonitorState()
         stale.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(nasJSON(stale: true, collectedAge: 25 * 60)), now: now)

@@ -1146,6 +1146,61 @@ enum L10n {
             ?? t("\(range) · Claude \(claude)", "\(range) · Claude \(claude)")
     }
 
+    // MARK: 본체 대시보드 — 도구별 토큰·나스(FleetMonitorText.swift)
+
+    static var sectionFleetTools: String { t("도구별 토큰 · 오늘", "Tokens by tool · today") }
+    static var sectionNas: String { t("나스 저장장치", "NAS storage") }
+    static func fleetBreakdown(input: String, output: String, cacheRead: String, cacheWrite: String) -> String {
+        t("입력 \(input) · 출력 \(output) · 캐시 읽기 \(cacheRead) · 쓰기 \(cacheWrite)",
+          "In \(input) · Out \(output) · Cache read \(cacheRead) · write \(cacheWrite)")
+    }
+    static func fleetReasoning(_ value: String) -> String { t("생각 \(value)", "Reasoning \(value)") }
+    static func fleetLastUsed(_ ago: String) -> String { t("마지막 \(ago)", "Last \(ago)") }
+    static func fleetCalls(_ count: Int) -> String { t("호출 \(count)", "\(count) calls") }
+    static var fleetToolUnset: String { t("기록 없음", "No records") }
+    static var fleetToolError: String { t("수집 오류", "Collect error") }
+    static var fleetToolStale: String { t("갱신 지연", "Stale") }
+    static var fleetToolMissing: String { t("값 없음", "No value") }
+    static func fleetTodayTotal(_ value: String) -> String { t("오늘 합계 \(value)", "Today \(value)") }
+    static var fleetDisconnected: String { t("대시보드 연결 안 됨", "Dashboard not connected") }
+    static var fleetDisconnectedShort: String { t("연결 안 됨", "Not connected") }
+    static func fleetValueAge(_ age: String) -> String { t("\(age) 전 값", "values from \(age) ago") }
+    static var fleetFailureUnreachable: String { t("응답 없음", "No answer") }
+    static var fleetFailureTimeout: String { t("시간 초과", "Timed out") }
+    static var fleetFailureHTTP: String { t("HTTP 오류", "HTTP error") }
+    static var fleetFailureTooLarge: String { t("응답이 너무 큼", "Response too large") }
+    static var fleetFailureCorrupt: String { t("응답 손상", "Bad response") }
+    static var fleetFailureMissingTools: String { t("도구별 칸 없음", "No per-tool fields") }
+    static var fleetFailureMissingNas: String { t("나스 칸 없음", "No NAS fields") }
+    static func fleetApprox(_ value: String) -> String { t("약 \(value)", "~\(value)") }
+    static func fleetTemp(_ celsius: Int) -> String { t("\(celsius)℃", "\(celsius)°C") }
+    static func nasRaidRebuild(_ percent: String) -> String { t("RAID 복제 \(percent)", "RAID rebuild \(percent)") }
+    static func nasRaidPartial(up: Int, total: Int) -> String { t("RAID \(up)/\(total)만 정상", "RAID \(up)/\(total) up") }
+    static func nasRaidOk(up: Int, total: Int) -> String { t("RAID 정상 \(up)/\(total)", "RAID OK \(up)/\(total)") }
+    static func nasSsdTemp(_ temp: String) -> String { t("SSD \(temp)", "SSD \(temp)") }
+    static var nasOk: String { t("정상", "OK") }
+    static var nasRebuilding: String { t("RAID 복제 중", "RAID rebuilding") }
+    static var nasDegraded: String { t("RAID 한쪽 빠짐", "RAID degraded") }
+    static func nasStale(_ age: String) -> String { t("갱신 지연 \(age)", "Stale \(age)") }
+    static var nasUnreachable: String { t("나스 연결 안 됨", "NAS unreachable") }
+    static var nasNoSnapshot: String { t("나스 수집 기록 없음", "No NAS snapshot yet") }
+    static func nasNoAnswer(_ kind: String) -> String { t("나스 응답 없음 · \(kind)", "NAS did not answer · \(kind)") }
+    static var nasSmartNeedsRoot: String { t("SMART 권한 없음", "SMART needs root") }
+    static var nasSmartPassed: String { t("SMART 정상", "SMART OK") }
+    static var nasSmartFailed: String { t("SMART 이상", "SMART failing") }
+    static var nasSmartUnknown: String { t("SMART 모름", "SMART unknown") }
+    static func nasSmartWear(_ percent: Int) -> String { t("수명 \(percent)% 사용", "\(percent)% worn") }
+    static func nasSmartUnreadable(_ reason: String) -> String { t("SMART 못 읽음 · \(reason)", "SMART unreadable · \(reason)") }
+    static var nasTempUnknown: String { t("온도 모름", "Temp unknown") }
+    static func nasDetailRebuilding(_ percent: String) -> String { t("복제 중 \(percent)", "rebuilding \(percent)") }
+    static var nasDetailDegraded: String { t("한쪽 빠짐", "degraded") }
+    static func nasMembersUp(up: Int, total: Int) -> String { t("\(up)/\(total) 정상", "\(up)/\(total) up") }
+    static func nasHdd(_ name: String) -> String { t("하드 \(name)", "HDD \(name)") }
+    static func nasCollected(_ stamp: String) -> String { t("수집 \(stamp)", "Collected \(stamp)") }
+    static func nasUptime(_ value: String) -> String { t("가동 \(value)", "Up \(value)") }
+    static var nasDetailsOpen: String { t("자세히 ⌄", "Details ⌄") }
+    static var nasDetailsClose: String { t("접기 ⌃", "Hide ⌃") }
+
     // MARK: 빈 값 어휘
 
     static var notInstalled: String { t("미설치", "Not installed") }
