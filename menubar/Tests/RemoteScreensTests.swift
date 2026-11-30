@@ -11,33 +11,33 @@ struct RemoteScreensTests {
         // 1. 정상 항목 — 순서대로, 계정·포트 보존.
         let ok = parse("""
         {"screens":[
-          {"name":"studio2","url":"vnc://imac@100.75.151.101"},
-          {"name":"macmini","url":"vnc://pang@100.108.168.3:5900"},
-          {"name":"  air  ","url":"vnc://100.124.176.111/"}
+          {"name":"worker1","url":"vnc://alpha@100.64.0.10"},
+          {"name":"worker2","url":"vnc://beta@100.64.0.11:5900"},
+          {"name":"  worker3  ","url":"vnc://100.64.0.12/"}
         ]}
         """)
-        precondition(ok.map(\.name) == ["studio2", "macmini", "air"], "\(ok.map(\.name))")
-        precondition(ok[0].url.absoluteString == "vnc://imac@100.75.151.101", ok[0].url.absoluteString)
-        precondition(ok[1].url.absoluteString == "vnc://pang@100.108.168.3:5900", ok[1].url.absoluteString)
-        precondition(ok[2].url.absoluteString == "vnc://100.124.176.111", ok[2].url.absoluteString)
+        precondition(ok.map(\.name) == ["worker1", "worker2", "worker3"], "\(ok.map(\.name))")
+        precondition(ok[0].url.absoluteString == "vnc://alpha@100.64.0.10", ok[0].url.absoluteString)
+        precondition(ok[1].url.absoluteString == "vnc://beta@100.64.0.11:5900", ok[1].url.absoluteString)
+        precondition(ok[2].url.absoluteString == "vnc://100.64.0.12", ok[2].url.absoluteString)
 
         // 2. 거부 — 비밀번호 포함, 다른 프로토콜, LAN·공인 주소, 호스트 이름, 대역 밖, 경로·쿼리, 이상한 계정.
         let rejected = parse("""
         {"screens":[
-          {"name":"pw","url":"vnc://imac:secret@100.75.151.101"},
-          {"name":"http","url":"http://100.75.151.101"},
-          {"name":"ssh","url":"ssh://imac@100.75.151.101"},
-          {"name":"lan","url":"vnc://imac@192.168.8.159"},
+          {"name":"pw","url":"vnc://alpha:secret@100.64.0.10"},
+          {"name":"http","url":"http://100.64.0.10"},
+          {"name":"ssh","url":"ssh://alpha@100.64.0.10"},
+          {"name":"lan","url":"vnc://alpha@192.168.1.20"},
           {"name":"public","url":"vnc://8.8.8.8"},
-          {"name":"dns","url":"vnc://studio2.local"},
+          {"name":"dns","url":"vnc://worker1.local"},
           {"name":"below","url":"vnc://100.63.255.255"},
           {"name":"above","url":"vnc://100.128.0.1"},
-          {"name":"lead0","url":"vnc://100.075.151.101"},
-          {"name":"path","url":"vnc://100.75.151.101/x"},
-          {"name":"query","url":"vnc://100.75.151.101?a=1"},
-          {"name":"user","url":"vnc://a%20b@100.75.151.101"},
-          {"name":"","url":"vnc://100.75.151.101"},
-          {"url":"vnc://100.75.151.101"},
+          {"name":"lead0","url":"vnc://100.064.0.10"},
+          {"name":"path","url":"vnc://100.64.0.10/x"},
+          {"name":"query","url":"vnc://100.64.0.10?a=1"},
+          {"name":"user","url":"vnc://a%20b@100.64.0.10"},
+          {"name":"","url":"vnc://100.64.0.10"},
+          {"url":"vnc://100.64.0.10"},
           {"name":"nourl"}
         ]}
         """)
@@ -67,7 +67,7 @@ struct RemoteScreensTests {
         precondition(actions.map(\.id) == ["remote-all", "remote-0", "remote-1"], "\(actions.map(\.id))")
         precondition(actions.allSatisfy { $0.group == .app && $0.closesMenu })
         precondition(actions[0].title == "원격 화면 전체 열기" && actions[0].detail == "워커 2대 화면 공유", actions[0].detail)
-        precondition(actions[2].title == "원격 화면 · macmini")
+        precondition(actions[2].title == "원격 화면 · worker2")
         _ = actions[0].run()
         _ = actions[2].run()
         precondition(opened.count == 2 && opened[0].count == 2 && opened[1] == [ok[1].url])

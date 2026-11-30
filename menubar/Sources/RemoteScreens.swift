@@ -2,7 +2,7 @@ import Foundation
 
 // 워커 맥 원격 화면(화면 공유) 버튼. 주소는 공개 저장소에 박지 않고
 // ~/.config/cc-menubar/remote-screens.json에서 읽는다:
-//   {"screens":[{"name":"studio2","url":"vnc://imac@100.75.151.101"}]}
+//   {"screens":[{"name":"worker1","url":"vnc://alpha@100.64.0.10"}]}
 // 비밀번호는 넣지 않는다(화면 공유 앱이 키체인에 저장한 값을 쓴다). 비밀번호가 든 주소는 항목째 버린다.
 // 열 수 있는 주소는 vnc:// 이면서 호스트가 Tailscale 대역(100.64.0.0/10) IPv4인 것뿐이다.
 // 같은 와이파이 주소·호스트 이름은 받지 않는다(관제 표면은 Tailscale로만 연다).
