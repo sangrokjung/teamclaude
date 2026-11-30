@@ -5140,6 +5140,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var fleetMonitorTimer: Timer?
     /// 패널 링크(~/.config/cc-menubar/links.json). 없거나 틀리면 빈 목록이라 버튼이 숨는다.
     var currentLinks: [DashboardLink] = []
+    var currentRemoteScreens: [RemoteScreen] = []
     /// 파일 넣기(~/.config/cc-menubar/importers.json, FileImporters.swift). 비면 동작과 끌어다 놓기를 숨긴다.
     var currentImporters: [FileImporter] = []
     let fileImportRunner = FileImportRunner()
@@ -6133,6 +6134,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.currentCliFleetReport = scan.report
             self.applyLinks(scan.links)
             self.applyImporters(scan.importers)
+            self.applyRemoteScreens(scan.remoteScreens)
             self.scheduleDashboardRefresh(reason: "loadCliFleetInBackground")
             return self.cliTracker.state(host: self.cliHostName, now: Date()).snapshot
         }
@@ -6145,6 +6147,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for dashboard in [cachedDashboardView, openDashboardView].compactMap({ $0 }) {
             dashboard.links = links
             if let menu = statusItem?.menu { dashboard.actions = dashboardActions(menu: menu) }
+        }
+    }
+
+    /// 원격 화면 설정이 바뀌면 동작 목록(⌘K)을 새로 만든다. 지운 머신이 목록에 남지 않게 한다.
+    func applyRemoteScreens(_ screens: [RemoteScreen]) {
+        guard screens != currentRemoteScreens else { return }
+        currentRemoteScreens = screens
+        for dashboard in [cachedDashboardView, openDashboardView].compactMap({ $0 }) {
+            if let menu = statusItem?.menu { dashboard.actions = dashboardActions(menu: menu) }
+        }
+    }
+
+    /// 메뉴를 닫고 화면 공유 창을 연다. 여러 대면 창이 겹쳐 뜨지 않게 조금씩 띄워 연다.
+    func openRemoteScreens(_ urls: [URL], menu: NSMenu?) {
+        menu?.cancelTracking()
+        for (index, url) in urls.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(600 * index)) {
+                NSWorkspace.shared.open(url)
+            }
         }
     }
 
@@ -6646,6 +6667,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions += dashboardLinkActions(currentLinks) { [weak self, weak menu] url in self?.openDashboardLink(url, menu: menu) }
         // 파일 넣기(importers.json). 메뉴를 닫고 파일 고르기 창을 띄운다.
         actions += fileImportActions(currentImporters) { [weak self, weak menu] importer in self?.chooseFilesForImport(importer, menu: menu) }
+        // 워커 원격 화면(remote-screens.json). 누르면 메뉴를 닫고 화면 공유 창을 연다.
+        actions += remoteScreenActions(currentRemoteScreens) { [weak self, weak menu] urls in self?.openRemoteScreens(urls, menu: menu) }
         actions.append(DashboardAction(id: "restart", group: .app, title: L10n.actionRestart, detail: L10n.actionRestartDetail) { [weak self] in
             self?.restartTeamClaudeAction(); closeMenu(); return nil
         })

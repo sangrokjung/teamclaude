@@ -83,6 +83,7 @@ struct CliBackgroundScan {
     let report: CliFleetReport?
     let links: [DashboardLink]
     var importers: [FileImporter] = []
+    var remoteScreens: [RemoteScreen] = []
 
     static func run(now: Date = Date()) -> CliBackgroundScan {
         CliBackgroundScan(
@@ -90,7 +91,8 @@ struct CliBackgroundScan {
             agyActivity: CliActivityScanner.agy(root: CliActivityScanner.agyConversationsURL(), now: now),
             report: CliFleetReport.load(),
             links: DashboardLinks.load(),
-            importers: FileImporters.load())
+            importers: FileImporters.load(),
+            remoteScreens: RemoteScreens.load())
     }
 }
 
