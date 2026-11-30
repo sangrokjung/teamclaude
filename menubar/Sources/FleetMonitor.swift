@@ -211,12 +211,13 @@ enum FleetMonitorParse {
     /// 네 도구 중 응답에 맞게 든 것만 돌려준다(빠진 도구는 화면이 "값 없음"으로 그린다).
     /// 틀린 원소는 그 도구만 버리고, 모르는 도구 이름과 같은 도구의 두 번째 줄은 무시한다.
     static func tools(_ data: Data) -> Result<[FleetToolUsage], FleetFetchFailure> {
-        let parsed = object(data)
-        guard case .success(let raw) = parsed else {
-            if case .failure(let failure) = parsed { return .failure(failure) }
-            return .failure(.corrupt)
+        let root: [String: Any]
+        switch object(data) {
+        case .failure(let failure): return .failure(failure)
+        case .success(let raw):
+            guard let dictionary = raw as? [String: Any] else { return .failure(.corrupt) }
+            root = dictionary
         }
-        guard let root = raw as? [String: Any] else { return .failure(.corrupt) }
         guard let toolsRaw = root["tools"], !(toolsRaw is NSNull) else { return .failure(.missingField) }
         guard let items = toolsRaw as? [Any], items.count <= maxTools else { return .failure(.corrupt) }
         var byTool: [FleetToolKind: FleetToolUsage] = [:]
@@ -247,12 +248,13 @@ enum FleetMonitorParse {
     /// schema는 JSON 정수 1만 받는다. 목록 원소가 하나라도 틀리면 전체를 거부한다
     /// (틀린 RAID 줄을 버리면 한쪽 빠진 배열이 정상으로 보일 수 있다).
     static func nas(_ data: Data) -> Result<NasStatus, FleetFetchFailure> {
-        let parsed = object(data)
-        guard case .success(let raw) = parsed else {
-            if case .failure(let failure) = parsed { return .failure(failure) }
-            return .failure(.corrupt)
+        let root: [String: Any]
+        switch object(data) {
+        case .failure(let failure): return .failure(failure)
+        case .success(let raw):
+            guard let dictionary = raw as? [String: Any] else { return .failure(.corrupt) }
+            root = dictionary
         }
-        guard let root = raw as? [String: Any] else { return .failure(.corrupt) }
         guard root["schema"] != nil else { return .failure(.missingField) }
         guard CliStatusCodec.isInteger(root["schema"], equalTo: 1) else { return .failure(.corrupt) }
         guard let generated = timestamp(root["generated_at"]), let reachable = root["reachable"] as? Bool else {
