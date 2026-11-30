@@ -51,6 +51,22 @@ TeamClaude 서버 재시작, 로그인 시 열기(.app 배포본만), 종료를 
 
 화면 규칙(색·글자·간격)은 [DESIGN.md](DESIGN.md)에 있습니다.
 
+### 본체 대시보드: 도구별 토큰·나스 저장장치
+
+CLI 탭에 본체 대시보드(fleet-monitor)에서 읽는 두 섹션을 더할 수 있습니다. Claude Code·Codex·Grok·Antigravity의
+오늘 토큰(`GET <base>/api/tokens?range=day`의 `tools[]`)과 사무실 나스(`GET <base>/api/nas`: RAID 복제 진행률·SSD 온도·
+볼륨 사용량·SMART)입니다. 주소는 이 저장소에 두지 않고 `~/.config/cc-menubar/fleet-monitor.json` 또는 env
+`CC_MENUBAR_FLEET_MONITOR_BASE`(env가 이기고, env 값이 틀리면 파일로 물러나지 않고 숨깁니다)에서 읽습니다.
+
+```json
+{"base": "http://100.x.y.z:8791"}
+```
+
+`http`·`https` + 호스트(+포트)만 받습니다. 경로·쿼리·사용자 정보·조각이 있거나 파일이 없으면 두 섹션을 숨깁니다.
+60초마다 메인 스레드 밖에서 묻고, 5초 넘으면 실패, 응답은 1MiB까지만 받으며(받는 중에 끊음) 리다이렉트는 따르지
+않습니다. 실패하면 "대시보드 연결 안 됨"과 이유(응답 없음·시간 초과·HTTP 오류·응답 손상·도구별 칸 없음)를 글자로
+보이고, 앞선 값은 흐리게 남기며 "N분 전 값"이라고 씁니다.
+
 ### 대시보드 링크
 
 하단 막대의 버튼을 누르면 정해 둔 페이지(예: AI 비용 대시보드)를 브라우저로 열고 메뉴를 닫습니다.

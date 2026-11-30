@@ -68,6 +68,27 @@ The same entries are in the action list (⌘K, app group). The address is not in
 Only `http` and `https` URLs with a host are used (up to five; titles longer than 24 characters are shortened). The footer shows
 the first one. If the file is missing or broken, or no entry is valid, the button is hidden. The file is read every minute.
 
+### Hub dashboard: tokens by tool and NAS storage
+
+The CLI tab can show two more sections read from a hub dashboard (fleet-monitor): today's tokens for Claude Code, Codex,
+Grok and Antigravity (`GET <base>/api/tokens?range=day`, field `tools[]`) and the office NAS (`GET <base>/api/nas`: RAID
+rebuild progress, SSD temperature, volume use, SMART). The address is not in this repository; the app reads
+`~/.config/cc-menubar/fleet-monitor.json`, or the env `CC_MENUBAR_FLEET_MONITOR_BASE` (which wins, and an invalid env value
+hides the feature instead of falling back to the file):
+
+```json
+{"base": "http://100.x.y.z:8791"}
+```
+
+Only `http`/`https` with a host (and port) is accepted; a path, query, user info or fragment hides the sections, and so
+does a missing file. The app asks every 60 seconds off the main thread, waits at most 5 seconds, reads at most 1 MiB per
+response (cut while receiving) and does not follow redirects. Each tool row shows today's total, input / output / cache
+read / cache write (and reasoning), last use and calls; a state other than `ok` is written next to it (No records, Collect
+error, Stale). The NAS line reads like "RAID rebuild 6.2% · ~15h · SSD 43°C · 1.3/14.6TB" (sizes in 1024 units, as `df -h`);
+press it for RAID, SSD, disk and volume details. "Dashboard not connected" with the reason (no answer, timed out, HTTP
+error, bad response, no per-tool fields) is shown when a call fails; earlier values stay, dimmed, with "values from N
+min ago".
+
 ### File import
 
 The action list (⌘K, app group) can hand files to a command on this Mac, for example a script that imports bank or card

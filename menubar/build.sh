@@ -49,6 +49,8 @@ if [ "${CC_MENUBAR_SKIP_SNAPSHOT:-0}" != "1" ]; then
     CC_MENUBAR_BINARY="$CANDIDATE" python3 "$SCRIPT_DIR/Tests/snapshot_test_fleet_fixture.py"
     # CLI 탭 Grok·agy 머신 표(cliFleet·cliLocal)와 하단 링크 버튼(links).
     CC_MENUBAR_BINARY="$CANDIDATE" python3 "$SCRIPT_DIR/Tests/snapshot_test_cli_fleet.py"
+    # CLI 탭 도구별 토큰·나스 저장장치(fleetMonitor): 정상·펼침·연결 안 됨·앞선 값·설정 없음·영어.
+    CC_MENUBAR_BINARY="$CANDIDATE" python3 "$SCRIPT_DIR/Tests/snapshot_test_fleet_monitor.py"
 fi
 mv -f "$CANDIDATE" "$BINARY"
 
