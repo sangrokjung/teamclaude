@@ -53,6 +53,7 @@ struct FleetMonitorTests {
         collectorContract()
         reviewRound1()
         fixtureAndPoller()
+        reviewRound2()
         client()
         print("FleetMonitorTests OK")
     }
@@ -238,7 +239,7 @@ struct FleetMonitorTests {
         precondition(notice?.text == "대시보드 연결 안 됨 · 시간 초과 · 5분 전 값", "\(String(describing: notice))")
         precondition(fleetToolRows(state, now: later).allSatisfy(\.dimmed))
         let nas = nasPresentation(state, now: later)
-        precondition(nas.word == "연결 안 됨 · 시간 초과 · 5분 전 값" && nas.dimmed, nas.word)
+        precondition(nas.word == "연결 안 됨 · 시간 초과 · 6분 전 값" && nas.dimmed, nas.word)
         state.apply(tools: FleetMonitorParse.tools(tokensJSON()), nas: FleetMonitorParse.nas(nasJSON()), now: later)
         precondition(state.toolsFailure == nil && state.nasFailure == nil && fleetToolsNotice(state, now: later) == nil)
         print("✓ stateKeepsLastGood")
@@ -393,7 +394,7 @@ struct FleetMonitorTests {
         var downCached = FleetMonitorState()
         downCached.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(nasJSON(reachable: false, error: #""ssh_timeout""#)), now: now)
         downCached.apply(tools: .failure(.timeout), nas: .failure(.corrupt), now: now.addingTimeInterval(120))
-        precondition(nasPresentation(downCached, now: now.addingTimeInterval(120)).word == "연결 안 됨 · 응답 손상 · 2분 전 값",
+        precondition(nasPresentation(downCached, now: now.addingTimeInterval(120)).word == "연결 안 됨 · 응답 손상 · 3분 전 값",
                      nasPresentation(downCached, now: now.addingTimeInterval(120)).word)
 
         // M1: 관측 목록이 모두 비었거나 빠졌으면 정상이 아니라 "상태 모름". 존재하지만 타입이 틀린 칸은 거부.
@@ -454,14 +455,19 @@ struct FleetMonitorTests {
         let poller = FleetMonitorPoller(loadBase: { base },
                                         makeClient: { FleetMonitorClient(base: $0, configuration: stubConfiguration()) })
         var changes = 0
-        poller.onChange = { changes += 1 }
+        var seen: [FleetMonitorState?] = []
+        poller.onChange = { changes += 1; seen.append(poller.state) }
         poller.poll()
         poller.poll() // 진행 중이면 두 번째는 건너뛴다
         spin { poller.state?.checkedAt != nil }
         precondition(poller.state?.tools?.count == 4 && poller.state?.nas != nil)
         precondition(FleetStubProtocol.seenURLs.filter { $0.contains("/api/tokens") }.count == 1, "\(FleetStubProtocol.seenURLs)")
         base = URL(string: "http://other.test:8791")
+        seen = []
         poller.poll()
+        spin { !seen.isEmpty }
+        precondition(seen.first??.tools == nil && seen.first??.nas == nil && seen.first??.checkedAt == nil,
+                     "the old address's values must be dropped (and announced) before the new answer: \(String(describing: seen.first))")
         spin { poller.state?.checkedAt != nil && poller.client?.base.host == "other.test" && !poller.isFetching }
         precondition(poller.client?.base.host == "other.test")
         base = nil
@@ -469,6 +475,80 @@ struct FleetMonitorTests {
         spin { poller.state == nil && !poller.isFetching }
         precondition(poller.state == nil && poller.client == nil && changes >= 3, "\(changes)")
         print("✓ fixtureAndPoller")
+    }
+
+    // MARK: 7e. PR #112 검토 2차(I1 나이 기준·M1 관측값·M2 바이트 상한·M4 픽스처)
+    static func reviewRound2() {
+        let okRaid = #"[{"name":"md1","level":"raid1","members_total":2,"members_up":2,"state":"ok"}]"#
+        func raw(collectedAge: Int?, reachable: Bool = true, error: String = "null", raid: String = okRaid) -> Data {
+            let collected = collectedAge.map { "\(nowSeconds - $0)" } ?? "null"
+            return Data("""
+            {"schema":1,"reachable":\(reachable),"error":\(error),"collected_at":\(collected),
+             "ssd":[{"name":"nvme0n1","temp_c":40}],"disks":[],"raid":\(raid),"volumes":[]}
+            """.utf8)
+        }
+        // I1 재현: 25분 된 수집값을 받고 60초 뒤 시간 초과 → 나이는 수신이 아니라 수집 기준(26분).
+        var state = FleetMonitorState()
+        state.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(raw(collectedAge: 25 * 60)), now: now)
+        state.apply(tools: .failure(.timeout), nas: .failure(.timeout), now: now.addingTimeInterval(60))
+        let later = nasPresentation(state, now: now.addingTimeInterval(60))
+        precondition(later.word == "연결 안 됨 · 시간 초과 · 26분 전 값" && later.dimmed, later.word)
+        // reachable:false 기록도 10분을 넘으면 "N분 전 기록"이고 흐리게.
+        var oldDown = FleetMonitorState()
+        oldDown.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(raw(collectedAge: 25 * 60, reachable: false, error: #""ssh_timeout""#)), now: now)
+        let oldDownText = nasPresentation(oldDown, now: now)
+        precondition(oldDownText.word == "나스 연결 안 됨 · 25분 전 기록" && oldDownText.tone == .error && oldDownText.dimmed, "\(oldDownText)")
+        var freshDown = FleetMonitorState()
+        freshDown.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(raw(collectedAge: 120, reachable: false, error: #""ssh_timeout""#)), now: now)
+        precondition(nasPresentation(freshDown, now: now).word == "나스 연결 안 됨" && !nasPresentation(freshDown, now: now).dimmed)
+        // reachable:false 기록을 받은 뒤 전송까지 실패해도 나이는 수집 기준.
+        oldDown.apply(tools: .failure(.timeout), nas: .failure(.unreachable), now: now.addingTimeInterval(60))
+        precondition(nasPresentation(oldDown, now: now.addingTimeInterval(60)).word == "연결 안 됨 · 응답 없음 · 26분 전 값",
+                     nasPresentation(oldDown, now: now.addingTimeInterval(60)).word)
+        // collected_at이 없을 때만 수신 시각을 쓰고, 그렇다고 밝힌다.
+        var noStamp = FleetMonitorState()
+        noStamp.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(raw(collectedAge: nil)), now: now)
+        noStamp.apply(tools: .failure(.timeout), nas: .failure(.timeout), now: now.addingTimeInterval(300))
+        precondition(nasPresentation(noStamp, now: now.addingTimeInterval(300)).word == "연결 안 됨 · 시간 초과 · 5분 전 값(수신 기준)",
+                     nasPresentation(noStamp, now: now.addingTimeInterval(300)).word)
+
+        // M1: 장치 이름만 있으면 건강을 말할 수 없다 — 요약과 상태 글자 모두 "모름".
+        var nameOnly = FleetMonitorState()
+        nameOnly.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(Data(#"{"schema":1,"reachable":true,"disks":[{"name":"sda"}]}"#.utf8)), now: now)
+        let nameOnlyText = nasPresentation(nameOnly, now: now)
+        precondition(nameOnlyText.summary == "나스 상태 모름" && nameOnlyText.word == "상태 모름" && nameOnlyText.tone == .off, "\(nameOnlyText)")
+        // needs_root만 있는 하드는 관측이 아니지만, 같은 응답의 RAID·볼륨은 관측이다(실물 파일 모양).
+        var hddOnly = FleetMonitorState()
+        hddOnly.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(Data("""
+        {"schema":1,"reachable":true,"disks":[{"name":"sda","smart":{"available":false,"reason":"needs_root"}}]}
+        """.utf8)), now: now)
+        precondition(nasPresentation(hddOnly, now: now).word == "상태 모름")
+
+        // M2: 결합 문자가 붙은 한 글자도 바이트 상한으로 자른다(이름 160B, 오류 320B).
+        let heavy = "a" + String(repeating: "\u{0301}", count: 2_000)
+        precondition(heavy.count == 1)
+        guard case .success(let capped) = FleetMonitorParse.nas(Data("""
+        {"schema":1,"reachable":true,"error":"\(heavy)","disks":[{"name":"\(heavy)","temp_c":30}]}
+        """.utf8)) else { preconditionFailure("combining marks must parse") }
+        precondition(capped.disks[0].name.utf8.count <= FleetMonitorParse.maxNameBytes, "\(capped.disks[0].name.utf8.count)")
+        precondition(capped.error!.utf8.count <= FleetMonitorParse.maxErrorBytes, "\(capped.error!.utf8.count)")
+        precondition(FleetMonitorParse.maxNameBytes == 160 && FleetMonitorParse.maxErrorBytes == 320)
+        let mixed = String(repeating: "가", count: 100)
+        let cappedMixed = FleetMonitorParse.capped(mixed, 80, bytes: 120)
+        precondition(cappedMixed.utf8.count <= 120 && cappedMixed.hasSuffix("…"), "\(cappedMixed.utf8.count)")
+
+        // M4: 오류를 먼저 읽고, 객체가 아닌 본문(null·스칼라)은 직렬화하지 않고 거부한다.
+        guard case .success(let errorWins) = FleetMonitorState.fixture(["nas": NSNull(), "nasError": "timeout"], now: now) else {
+            preconditionFailure("an explicit error must not need the body")
+        }
+        precondition(errorWins.nasFailure == .timeout && errorWins.nas == nil)
+        for bad: Any in [NSNull(), 5, true] {
+            if case .success = FleetMonitorState.fixture(["nas": bad], now: now) { preconditionFailure("must reject scalar body \(bad)") }
+        }
+        if case .success = FleetMonitorState.fixture(["tokens": NSNull(), "okAgeSeconds": 60], now: now) {
+            preconditionFailure("a cached body must be an object too")
+        }
+        print("✓ reviewRound2")
     }
 
     static func spin(_ done: () -> Bool) {
