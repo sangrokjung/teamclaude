@@ -261,9 +261,13 @@ let nasStaleAfterSeconds = 600
 
 /// 묵은 값이면 그 나이("25분"), 아니면 nil. 서버 stale과 collected_at 경과를 둘 다 본다.
 func nasStaleAge(_ nas: NasStatus, now: Date) -> String? {
-    let age = nas.collectedAt.map { fleetSecondsSince($0, now: now) }
-    guard nas.stale || (age ?? 0) > nasStaleAfterSeconds else { return nil }
-    return age.map { L10n.duration(seconds: $0) } ?? ""
+    guard nasIsStale(nas, now: now) else { return nil }
+    return nas.collectedAt.map { L10n.duration(seconds: fleetSecondsSince($0, now: now)) } ?? ""
+}
+
+/// 묵은 값인가: 서버가 stale:true를 보냈거나 collected_at 경과가 600초를 넘었다. 도달 여부와 무관하게 한 번 판정한다.
+func nasIsStale(_ nas: NasStatus, now: Date) -> Bool {
+    nas.stale || (nas.collectedAt.map { fleetSecondsSince($0, now: now) > nasStaleAfterSeconds } ?? false)
 }
 
 /// 값의 나이. collected_at이 있으면 수집 기준이고, 없을 때만 마지막 수신 시각 기준이다(화면에 "수신 기준"이라고 밝힌다).
@@ -291,8 +295,9 @@ private func nasCachedFailureWord(_ failure: FleetFetchFailure, age: NasAge?) ->
 }
 
 /// 건강을 판정할 관측값이 있는 장치인가. 이름만 있거나 SMART를 못 읽었을 뿐이면 관측이 아니다.
+/// smart.available 값 자체(읽을 수 있다는 사실)와 빈 state는 건강을 말하지 않으므로 세지 않는다.
 private func nasDeviceObserved(_ device: NasDevice) -> Bool {
-    device.tempC != nil || device.state != nil || device.smart.available || device.smart.health != nil || !device.partitions.isEmpty
+    device.tempC != nil || !(device.state ?? "").isEmpty || device.smart.health != nil || !device.partitions.isEmpty
 }
 
 /// 관측한 것이 하나라도 있는가. reachable=true여도 관측값이 없으면 건강을 말할 수 없다("상태 모름").
@@ -355,26 +360,29 @@ func nasPresentation(_ state: FleetMonitorState, now: Date) -> NasPresentation {
     }
     let collected = nas.collectedAt.map { L10n.nasCollected(fleetClockFormatter.string(from: $0)) }
 
+    // 나이와 신선도는 도달 여부·전송 실패로 나누기 전에 한 번 정한다.
     let age = nasAge(nas, receivedAt: state.nasOkAt, now: now)
+    let stale = nasIsStale(nas, now: now)
 
     guard nas.reachable else {
         let summary = nas.error == "no_snapshot" ? L10n.nasNoSnapshot : L10n.nasNoAnswer(nas.error ?? StatusVocabulary.none)
-        // 연결 실패 기록도 수집 기준으로 묵었으면 지금의 장애가 아니라 "N분 전 기록"이다.
-        let oldRecord = age.map { !$0.byReceipt && $0.seconds > nasStaleAfterSeconds } ?? false
+        // 묵은 연결 실패 기록은 지금의 장애가 아니다. 수집 시각이 있으면 "N분 전 기록", 없으면 나이를 추측하지 않는다.
         let word: String
         let tone: PanelTone
         if let failure = state.nasFailure {
             word = nasCachedFailureWord(failure, age: age); tone = .wait
-        } else if oldRecord, let age {
-            word = "\(L10n.nasUnreachable) · \(L10n.nasRecordAge(L10n.duration(seconds: age.seconds)))"; tone = .error
+        } else if stale {
+            let record = nas.collectedAt.map { L10n.nasRecordAge(L10n.duration(seconds: fleetSecondsSince($0, now: now))) }
+                ?? L10n.nasOldOutageRecord
+            word = "\(L10n.nasUnreachable) · \(record)"; tone = .error
         } else {
             word = L10n.nasUnreachable; tone = .error
         }
         return NasPresentation(summary: summary, word: word, tone: tone, note: collected ?? "", details: [],
-                               dimmed: state.nasFailure != nil || oldRecord)
+                               dimmed: state.nasFailure != nil || stale)
     }
 
-    let staleAge = nasStaleAge(nas, now: now)
+    let staleAge = stale ? nasStaleAge(nas, now: now) : nil
     let (word, tone) = nasStatusWord(nas, state, staleAge: staleAge, now: now)
     var note: [String] = []
     // 묵은 값인데 상태 글자가 그 사실을 말하지 않으면(RAID 한쪽 빠짐 등) 부가 설명 맨 앞에 나이를 둔다.
