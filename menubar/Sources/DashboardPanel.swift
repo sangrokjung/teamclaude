@@ -39,7 +39,7 @@ enum DashboardTab: Int, CaseIterable {
         case .claude: return ["claude"]
         case .codex: return ["codex"]
         case .burn: return ["burn", "usage"]
-        case .cli: return ["cli", "higgsfield", "vocabulary"]
+        case .cli: return ["cli", "tools", "nas", "higgsfield", "vocabulary"]
         case .model: return ["model"]
         }
     }
