@@ -51,6 +51,8 @@ struct FleetMonitorTests {
         englishText()
         safeConversions()
         collectorContract()
+        reviewRound1()
+        fixtureAndPoller()
         client()
         print("FleetMonitorTests OK")
     }
@@ -190,7 +192,7 @@ struct FleetMonitorTests {
         var stale = FleetMonitorState()
         stale.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(nasJSON(stale: true, collectedAge: 25 * 60)), now: now)
         let staleText = nasPresentation(stale, now: now)
-        precondition(staleText.word == "갱신 지연 25분" && staleText.tone == .wait && staleText.dimmed, "\(staleText)")
+        precondition(staleText.word == "갱신 지연 · 25분 전 값" && staleText.tone == .wait && staleText.dimmed, "\(staleText)")
 
         var ok = FleetMonitorState()
         ok.apply(tools: .failure(.timeout),
@@ -236,7 +238,7 @@ struct FleetMonitorTests {
         precondition(notice?.text == "대시보드 연결 안 됨 · 시간 초과 · 5분 전 값", "\(String(describing: notice))")
         precondition(fleetToolRows(state, now: later).allSatisfy(\.dimmed))
         let nas = nasPresentation(state, now: later)
-        precondition(nas.word == "연결 안 됨 · 5분 전 값" && nas.dimmed, nas.word)
+        precondition(nas.word == "연결 안 됨 · 시간 초과 · 5분 전 값" && nas.dimmed, nas.word)
         state.apply(tools: FleetMonitorParse.tools(tokensJSON()), nas: FleetMonitorParse.nas(nasJSON()), now: later)
         precondition(state.toolsFailure == nil && state.nasFailure == nil && fleetToolsNotice(state, now: later) == nil)
         print("✓ stateKeepsLastGood")
@@ -349,6 +351,132 @@ struct FleetMonitorTests {
         print("✓ collectorContract")
     }
 
+    // MARK: 7c. PR #112 검토 1차(I1·I2·I3·M1·M2)
+    static func reviewRound1() {
+        // I1: 원본 형식(stale 없음)에서 25분 지난 값은 서버 신호가 없어도 묵은 값이다. 정상 색을 쓰지 않는다.
+        let okRaid = #"[{"name":"md1","level":"raid1","members_total":2,"members_up":2,"state":"ok"}]"#
+        func raw(collectedAge: Int, raid: String) -> Data {
+            Data("""
+            {"schema":1,"reachable":true,"error":null,"collected_at":\(nowSeconds - collectedAge),
+             "ssd":[{"name":"nvme0n1","temp_c":40}],"disks":[],"raid":\(raid),"volumes":[]}
+            """.utf8)
+        }
+        var old = FleetMonitorState()
+        old.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(raw(collectedAge: 25 * 60, raid: okRaid)), now: now)
+        let oldText = nasPresentation(old, now: now)
+        precondition(oldText.word == "갱신 지연 · 25분 전 값" && oldText.tone == .wait && oldText.dimmed, "\(oldText)")
+        precondition(fleetNasSummary(old, now: now) == "갱신 지연 · 25분 전 값")
+        var fresh = FleetMonitorState()
+        fresh.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(raw(collectedAge: 9 * 60, raid: okRaid)), now: now)
+        precondition(nasPresentation(fresh, now: now).word == "정상" && !nasPresentation(fresh, now: now).dimmed)
+        // 한쪽 빠진 RAID가 묵었으면 빨강 글자는 그대로, 값의 나이는 뒤에 붙고 흐리게.
+        var oldDegraded = FleetMonitorState()
+        oldDegraded.apply(tools: .failure(.timeout),
+                          nas: FleetMonitorParse.nas(raw(collectedAge: 30 * 60, raid: #"[{"name":"md1","level":"raid1","members_total":2,"members_up":1,"state":"degraded"}]"#)),
+                          now: now)
+        let oldDegradedText = nasPresentation(oldDegraded, now: now)
+        precondition(oldDegradedText.word == "RAID 한쪽 빠짐" && oldDegradedText.dimmed && oldDegradedText.note.hasPrefix("30분 전 값"),
+                     "\(oldDegradedText)")
+
+        // I2: 확인된 도구만의 합은 "오늘 합계"가 아니다. 하나도 없으면 합계를 숨긴다.
+        let all = try! FleetMonitorParse.tools(tokensJSON()).get()
+        var two = FleetMonitorState()
+        two.apply(tools: .success(Array(all.prefix(2))), nas: .failure(.timeout), now: now)
+        precondition(fleetToolsSummary(two) == "확인된 2/4개 도구 소계 15.3M", fleetToolsSummary(two))
+        var none = FleetMonitorState()
+        none.apply(tools: FleetMonitorParse.tools(tokensJSON(tools: "[]")), nas: .failure(.timeout), now: now)
+        precondition(fleetToolsSummary(none) == "값 없음", fleetToolsSummary(none))
+        precondition(fleetToolRows(none, now: now).allSatisfy { $0.word == "값 없음" && $0.total == StatusVocabulary.none })
+        precondition(fleetToolsSummary(readyState()) == "오늘 합계 15.3M")
+
+        // I3: 나스 캐시가 있는 상태의 실패(연결 안 됨 분기)도 이유를 함께.
+        var downCached = FleetMonitorState()
+        downCached.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(nasJSON(reachable: false, error: #""ssh_timeout""#)), now: now)
+        downCached.apply(tools: .failure(.timeout), nas: .failure(.corrupt), now: now.addingTimeInterval(120))
+        precondition(nasPresentation(downCached, now: now.addingTimeInterval(120)).word == "연결 안 됨 · 응답 손상 · 2분 전 값",
+                     nasPresentation(downCached, now: now.addingTimeInterval(120)).word)
+
+        // M1: 관측 목록이 모두 비었거나 빠졌으면 정상이 아니라 "상태 모름". 존재하지만 타입이 틀린 칸은 거부.
+        var empty = FleetMonitorState()
+        empty.apply(tools: .failure(.timeout), nas: FleetMonitorParse.nas(Data(#"{"schema":1,"reachable":true}"#.utf8)), now: now)
+        let emptyText = nasPresentation(empty, now: now)
+        precondition(emptyText.word == "상태 모름" && emptyText.summary == "나스 상태 모름" && emptyText.tone == .off, "\(emptyText)")
+        for bad in [#"{"schema":1,"reachable":true,"stale":"no"}"#, #"{"schema":1,"reachable":"true"}"#,
+                    #"{"schema":1,"reachable":true,"ssd":{}}"#, #"{"schema":1,"reachable":true,"error":5}"#] {
+            precondition(FleetMonitorParse.nas(Data(bad.utf8)) == .failure(.corrupt), "must reject \(bad)")
+        }
+        let badStamp = tokensJSON(tools: """
+        [{"tool":"claude","input":1,"output":1,"cache_read":0,"cache_create":0,"total":2,"calls":1,"state":"ok","last_ts":"yesterday"},
+         {"tool":"codex","input":1,"output":1,"cache_read":0,"cache_create":0,"total":2,"calls":1,"state":"ok","last_ok_at":true}]
+        """)
+        precondition((try? FleetMonitorParse.tools(badStamp).get())?.isEmpty == true, "wrongly typed time fields drop the row")
+
+        // M2: 문자열은 경계에서 자른다(오류 80자, 이름·마운트 40자).
+        let long = String(repeating: "x", count: 500)
+        guard case .success(let capped) = FleetMonitorParse.nas(Data("""
+        {"schema":1,"reachable":true,"error":"\(long)","ssd":[{"name":"\(long)","model":"\(long)"}],
+         "volumes":[{"mount":"/\(long)","size_bytes":10,"used_bytes":1}],
+         "raid":[{"name":"\(long)","level":"\(long)","members_total":2,"members_up":2,"state":"ok"}]}
+        """.utf8)) else { preconditionFailure("long strings must parse") }
+        precondition(capped.error!.count == 80 && capped.error!.hasSuffix("…"), "\(capped.error!.count)")
+        precondition(capped.ssd[0].name.count == 40 && capped.ssd[0].model.count == 40)
+        precondition(capped.volumes[0].mount.count == 40 && capped.raid[0].name.count == 40 && capped.raid[0].level.count == 40)
+        precondition(FleetMonitorParse.capped("short", 40) == "short")
+        // 그리기 쪽 말줄임은 한 글자씩 지우지 않는다: 긴 글자도 즉시 끝나고 폭 안에 든다.
+        let font = NSFont.systemFont(ofSize: 13)
+        let started = Date()
+        let clipped = PanelDraw.clipped(String(repeating: "가나다 abc ", count: 5_000), font, maxWidth: 200)
+        precondition(Date().timeIntervalSince(started) < 1.0, "clipping must not be linear in the string length")
+        precondition(PanelDraw.width(clipped, font) <= 200 && clipped.hasSuffix("…"))
+        precondition(PanelDraw.clipped("fits", font, maxWidth: 200) == "fits")
+        print("✓ reviewRound1")
+    }
+
+    // MARK: 7d. 스냅샷 픽스처(명시한 오류가 항상 우선)와 폴러(설정 없음·주소 바뀜·중복 억제)
+    static func fixtureAndPoller() {
+        let tokens = try! JSONSerialization.jsonObject(with: tokensJSON())
+        let nas = try! JSONSerialization.jsonObject(with: nasJSON())
+        guard case .success(let direct) = FleetMonitorState.fixture(["tokens": tokens, "nas": nas, "nasError": "timeout"], now: now) else {
+            preconditionFailure("fixture must parse")
+        }
+        precondition(direct.nas == nil && direct.nasFailure == .timeout && direct.tools?.count == 4, "error wins without okAgeSeconds")
+        guard case .success(let aged) = FleetMonitorState.fixture(["tokens": tokens, "nas": nas, "nasError": "timeout", "okAgeSeconds": 300], now: now) else {
+            preconditionFailure("aged fixture must parse")
+        }
+        precondition(aged.nas != nil && aged.nasFailure == .timeout && aged.nasOkAt == now.addingTimeInterval(-300))
+        precondition(aged.toolsFailure == nil, "no tokensError → tokens stay fresh")
+        if case .success = FleetMonitorState.fixture(["nasError": "melted"], now: now) { preconditionFailure("unknown error kind must fail") }
+
+        // 폴러
+        FleetStubProtocol.seenURLs = []
+        FleetStubProtocol.routes = ["/api/tokens": (200, tokensJSON(), nil), "/api/nas": (200, nasJSON(), nil)]
+        var base: URL? = URL(string: "http://stub.test:8791")
+        let poller = FleetMonitorPoller(loadBase: { base },
+                                        makeClient: { FleetMonitorClient(base: $0, configuration: stubConfiguration()) })
+        var changes = 0
+        poller.onChange = { changes += 1 }
+        poller.poll()
+        poller.poll() // 진행 중이면 두 번째는 건너뛴다
+        spin { poller.state?.checkedAt != nil }
+        precondition(poller.state?.tools?.count == 4 && poller.state?.nas != nil)
+        precondition(FleetStubProtocol.seenURLs.filter { $0.contains("/api/tokens") }.count == 1, "\(FleetStubProtocol.seenURLs)")
+        base = URL(string: "http://other.test:8791")
+        poller.poll()
+        spin { poller.state?.checkedAt != nil && poller.client?.base.host == "other.test" && !poller.isFetching }
+        precondition(poller.client?.base.host == "other.test")
+        base = nil
+        poller.poll()
+        spin { poller.state == nil && !poller.isFetching }
+        precondition(poller.state == nil && poller.client == nil && changes >= 3, "\(changes)")
+        print("✓ fixtureAndPoller")
+    }
+
+    static func spin(_ done: () -> Bool) {
+        let deadline = Date().addingTimeInterval(10)
+        while !done(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        precondition(done(), "timed out waiting")
+    }
+
     // MARK: 7. 영어 문구에 한글이 없다.
     static func englishText() {
         L10n.language = .en
@@ -372,7 +500,7 @@ struct FleetMonitorTests {
         var result = run(FleetMonitorClient(base: URL(string: "http://stub.test:8791")!, configuration: stubConfiguration()))
         precondition((try? result.tools.get())?.count == 4, "\(result.tools)")
         precondition((try? result.nas.get())?.reachable == true, "\(result.nas)")
-        precondition(FleetStubProtocol.seenPaths.contains("/api/tokens?range=day"), "\(FleetStubProtocol.seenPaths)")
+        precondition(FleetStubProtocol.seenURLs.contains("http://stub.test:8791/api/tokens?range=day"), "\(FleetStubProtocol.seenURLs)")
 
         FleetStubProtocol.routes = [
             "/api/tokens": (200, Data(repeating: 0x20, count: FleetMonitorParse.maxBytes + 10), nil),
@@ -382,13 +510,16 @@ struct FleetMonitorTests {
         precondition(result.tools == .failure(.tooLarge), "\(result.tools)")
         precondition(result.nas == .failure(.httpStatus), "\(result.nas)")
 
+        FleetStubProtocol.seenURLs = []
         FleetStubProtocol.routes = [
             "/api/tokens": (302, Data(), "http://elsewhere.test/api/tokens"),
             "/api/nas": (404, Data(), nil),
         ]
         result = run(FleetMonitorClient(base: URL(string: "http://stub.test:8791")!, configuration: stubConfiguration()))
         precondition(result.tools == .failure(.httpStatus), "redirect must not be followed: \(result.tools)")
-        precondition(!FleetStubProtocol.seenPaths.contains { $0.contains("elsewhere") })
+        precondition(FleetStubProtocol.seenURLs.filter { URL(string: $0)?.host == "elsewhere.test" }.isEmpty,
+                     "redirect target must not be requested: \(FleetStubProtocol.seenURLs)")
+        precondition(FleetStubProtocol.seenURLs.contains("http://stub.test:8791/api/tokens?range=day"))
         precondition(FleetMonitorClient.timeout == 5)
         print("✓ client")
     }
@@ -411,12 +542,12 @@ struct FleetMonitorTests {
 
 final class FleetStubProtocol: URLProtocol {
     static var routes: [String: (Int, Data, String?)] = [:]
-    static var seenPaths: [String] = []
+    static var seenURLs: [String] = []
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         guard let url = request.url else { return }
-        Self.seenPaths.append(url.path + (url.query.map { "?\($0)" } ?? ""))
+        Self.seenURLs.append(url.absoluteString)
         let (status, body, location) = Self.routes[url.path] ?? (404, Data(), nil)
         var headers = ["Content-Type": "application/json"]
         if let location { headers["Location"] = location }
