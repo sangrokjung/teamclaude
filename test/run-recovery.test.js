@@ -1865,7 +1865,9 @@ appendFileSync(process.env.FAKE_CODEX_CALLS, JSON.stringify({
   }
 });
 
-test('real run v2 rotation trusts the proxy attribution only for its own handle', async t => {
+// One fake supervisor + fake Claude for the v2 launcher tests. `state.mode`
+// picks the /rotate answer, `state.supervisorHeader` the v2 capability.
+async function v2RunFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'teamclaude-run-v2-rotation-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const bin = join(root, 'bin');
@@ -1915,15 +1917,13 @@ if (sessionFlag >= 0) {
 `;
   await writeFile(join(bin, 'claude'), fakeClaude, { mode: 0o755 });
 
-  let mode = 'match';
-  let supervisorHeader = true;
+  const state = { mode: 'match', supervisorHeader: true };
   const rotateAuth = [];
-  const rotateNext = [];
   const controlServer = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/teamclaude/status') {
       res.writeHead(200, {
         'content-type': 'application/json',
-        ...(supervisorHeader ? { 'x-teamclaude-recovery-handles': '1' } : {}),
+        ...(state.supervisorHeader ? { 'x-teamclaude-recovery-handles': '1' } : {}),
       });
       res.end(JSON.stringify({
         switchThreshold: 0.98,
@@ -1939,9 +1939,8 @@ if (sessionFlag >= 0) {
     }
     if (req.method === 'POST' && req.url === '/teamclaude/rotate') {
       rotateAuth.push(req.headers.authorization);
-      rotateNext.push(req.headers['x-teamclaude-next-recovery-handle']);
       const marker = parseClaudeRecoveryMarker(req.headers.authorization);
-      if (mode === 'attribution-unknown') {
+      if (state.mode === 'attribution-unknown') {
         res.writeHead(409, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ type: 'error', error: { type: 'attribution_unknown' } }));
         return;
@@ -1955,7 +1954,7 @@ if (sessionFlag >= 0) {
         previousAccountUuid: 'uuid-c',
         currentAccount: 'account-b',
         currentAccountUuid: 'uuid-b',
-        handle: mode === 'match' ? marker?.handle : 'A'.repeat(22),
+        handle: state.mode === 'match' ? marker?.handle : 'A'.repeat(22),
       }));
       return;
     }
@@ -1987,7 +1986,18 @@ if (sessionFlag >= 0) {
   delete env.CLAUDE_CODE_OAUTH_TOKEN;
   delete env.CLAUDE_CONFIG_DIR;
 
-  const matched = await runCli(['run'], { cwd: project, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const run = extraEnv => runCli(['run'], {
+    cwd: project,
+    env: { ...env, ...extraEnv },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return { state, rotateAuth, claudeCalls, run };
+}
+
+test('real run v2 rotation trusts the proxy attribution only for its own handle', async t => {
+  const { state, rotateAuth, claudeCalls, run } = await v2RunFixture(t);
+
+  const matched = await run({});
   const calls = await jsonLines(claudeCalls);
   assert.equal(matched.status, 0, matched.stderr);
   assert.equal(calls.length, 2);
@@ -1996,80 +2006,56 @@ if (sessionFlag >= 0) {
   const first = parseClaudeRecoveryMarker(`Bearer ${calls[0].oauthValue}`);
   const resumed = parseClaudeRecoveryMarker(`Bearer ${calls[1].oauthValue}`);
   assert.notEqual(resumed.handle, first.handle, 'the resumed child gets a fresh handle');
-  assert.equal(resumed.handle, rotateNext[0], 'the proxy was told the resumed child\'s handle');
   assert.equal(rotateAuth[0], `Bearer ${calls[0].oauthValue}`);
 
-  // A worker advertising v2 behind an older supervisor (no header): the
-  // supervisor would 403 a v2 marker, so the launcher must keep v1.
-  supervisorHeader = false;
-  mode = 'match';
-  await writeFile(claudeCalls, '');
-  await runCli(['run'], { cwd: project, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  const workerOnly = await jsonLines(claudeCalls);
-  assert.equal(workerOnly[0].oauthValue, recoveryToken('uuid-a'));
-  supervisorHeader = true;
-
   for (const failing of ['mismatch', 'attribution-unknown']) {
-    mode = failing;
+    state.mode = failing;
     await writeFile(claudeCalls, '');
-    const result = await runCli(['run'], { cwd: project, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const result = await run({});
     assert.equal(result.status, 9, `${failing}: ${result.stderr}`);
     assert.equal((await jsonLines(claudeCalls)).length, 1, `${failing}: no resume`);
   }
 
-  // A nested run inherits its parent's v2 marker: same account, own handle.
-  mode = 'match';
-  await writeFile(claudeCalls, '');
-  const parentHandle = 'P'.repeat(22);
-  const parentToken = `${recoveryToken('uuid-z')}.${parentHandle}`;
-  await runCli(['run'], {
-    cwd: project,
-    env: { ...env, CLAUDE_CODE_OAUTH_TOKEN: parentToken },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const nested = await jsonLines(claudeCalls);
-  const nestedMarker = parseClaudeRecoveryMarker(`Bearer ${nested[0].oauthValue}`);
-  assert.equal(nestedMarker.accountUuid, 'uuid-z');
-  assert.notEqual(nestedMarker.handle, parentHandle);
-  assert.notEqual(rotateAuth.at(-1), `Bearer ${parentToken}`, 'the parent handle is never rotated');
-
-  // The same nested run against a proxy without v2 support falls back to v1.
-  supervisorHeader = false;
-  await writeFile(claudeCalls, '');
-  await runCli(['run'], {
-    cwd: project,
-    env: { ...env, CLAUDE_CODE_OAUTH_TOKEN: parentToken },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  assert.equal((await jsonLines(claudeCalls))[0].oauthValue, recoveryToken('uuid-z'));
-  supervisorHeader = true;
-
-  // A resume without rotation (timeout) gives the new child its own handle.
-  await writeFile(claudeCalls, '');
-  const rotatesBeforeTimeout = rotateAuth.length;
-  const timedOut = await runCli(['run'], {
-    cwd: project,
-    env: { ...env, FAKE_RECORD: 'timeout' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const timeoutCalls = await jsonLines(claudeCalls);
-  assert.equal(timedOut.status, 0, timedOut.stderr);
-  assert.equal(timeoutCalls.length, 2);
-  assert.equal(rotateAuth.length, rotatesBeforeTimeout, 'a timeout does not rotate');
-  const beforeTimeout = parseClaudeRecoveryMarker(`Bearer ${timeoutCalls[0].oauthValue}`);
-  const afterTimeout = parseClaudeRecoveryMarker(`Bearer ${timeoutCalls[1].oauthValue}`);
-  assert.equal(afterTimeout.accountUuid, beforeTimeout.accountUuid);
-  assert.notEqual(afterTimeout.handle, beforeTimeout.handle);
-
   // A marker-looking token that does not parse never becomes an unmarked rotation.
+  state.mode = 'match';
   await writeFile(claudeCalls, '');
   const rotatesBefore = rotateAuth.length;
-  const malformed = await runCli(['run'], {
-    cwd: project,
-    env: { ...env, CLAUDE_CODE_OAUTH_TOKEN: `${recoveryToken('uuid-a')}.bad` },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const malformed = await run({ CLAUDE_CODE_OAUTH_TOKEN: `${recoveryToken('uuid-a')}.bad` });
   assert.equal(malformed.status, 9, malformed.stderr);
   assert.equal((await jsonLines(claudeCalls)).length, 1);
   assert.equal(rotateAuth.length, rotatesBefore, 'no /rotate call for a malformed marker');
+});
+
+test('real run seeds v2 only when supervisor and worker both support it', async t => {
+  const { state, claudeCalls, run } = await v2RunFixture(t);
+  state.supervisorHeader = false;
+  await run({});
+  assert.equal((await jsonLines(claudeCalls))[0].oauthValue, recoveryToken('uuid-a'));
+
+  // A nested run inherits its parent's v2 marker: same account, own handle,
+  // and v1 when this run's proxy does not support v2.
+  const parentHandle = 'P'.repeat(22);
+  const parentToken = `${recoveryToken('uuid-z')}.${parentHandle}`;
+  await writeFile(claudeCalls, '');
+  await run({ CLAUDE_CODE_OAUTH_TOKEN: parentToken });
+  assert.equal((await jsonLines(claudeCalls))[0].oauthValue, recoveryToken('uuid-z'));
+  state.supervisorHeader = true;
+  await writeFile(claudeCalls, '');
+  await run({ CLAUDE_CODE_OAUTH_TOKEN: parentToken });
+  const nested = parseClaudeRecoveryMarker(`Bearer ${(await jsonLines(claudeCalls))[0].oauthValue}`);
+  assert.equal(nested.accountUuid, 'uuid-z');
+  assert.notEqual(nested.handle, parentHandle);
+});
+
+test('real run gives a child resumed without rotation its own handle', async t => {
+  const { rotateAuth, claudeCalls, run } = await v2RunFixture(t);
+  const timedOut = await run({ FAKE_RECORD: 'timeout' });
+  const calls = await jsonLines(claudeCalls);
+  assert.equal(timedOut.status, 0, timedOut.stderr);
+  assert.equal(calls.length, 2);
+  assert.equal(rotateAuth.length, 0, 'a timeout does not rotate');
+  const before = parseClaudeRecoveryMarker(`Bearer ${calls[0].oauthValue}`);
+  const after = parseClaudeRecoveryMarker(`Bearer ${calls[1].oauthValue}`);
+  assert.equal(after.accountUuid, before.accountUuid);
+  assert.notEqual(after.handle, before.handle);
 });

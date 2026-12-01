@@ -8,11 +8,8 @@
 // are never evidence: a request already in flight on the failed account may
 // still succeed afterwards, and that must not shift the blame to another
 // account. Parallel failures on different accounts are never guessed between.
-//
-// A successful rotation tombstones the handle (late responses of the stopped
-// child cannot revive it) and registers the launcher's NEXT handle with the
-// failed account, which the proxy then excludes from that next child's first
-// dispatch (it queues for another account instead of returning to it).
+// A successful rotation tombstones the handle, so late responses of the
+// stopping child cannot revive it.
 //
 // In memory only. 단순화: Map insertion order as LRU, oldest evicted first at
 // the cap → upgrade path: a real LRU if handles ever churn far past the cap.
@@ -22,7 +19,7 @@ export const RECOVERY_LEDGER_MAX_FAILURES = 16;
 // Failures this close to the newest one are treated as overlapping.
 export const RECOVERY_FAILURE_OVERLAP_MS = 30_000;
 // The newest failure must be at most this old when /rotate asks; also the
-// lifetime of tombstones and first-dispatch exclusions.
+// lifetime of a rotated handle's tombstone.
 export const RECOVERY_FAILURE_MAX_AGE_MS = 10 * 60 * 1000;
 
 const ROTATABLE_STATUSES = new Set([401, 402, 403, 429]);
@@ -35,9 +32,10 @@ export class RecoveryLedger {
     maxAgeMs = RECOVERY_FAILURE_MAX_AGE_MS,
     now = Date.now,
   } = {}) {
-    this._failures = new Map();      // handle → { events: [{ accountUuid, status, at }], truncated }
+    // handle → { events: [{ accountUuid, status, at }], droppedAt }
+    // droppedAt: time of the newest failure dropped at the per-handle cap.
+    this._failures = new Map();
     this._consumed = new Map();      // handle → tombstone time
-    this._exclusions = new Map();    // next handle → { accountUuid, at }
     this._maxEntries = maxEntries;
     this._maxFailures = maxFailures;
     this._overlapMs = overlapMs;
@@ -55,7 +53,7 @@ export class RecoveryLedger {
     if (this._isConsumed(handle, now)) return;
     const code = Number.isInteger(status) ? status : 0;
     if (code !== 0 && !ROTATABLE_STATUSES.has(code)) return;
-    const entry = this._failures.get(handle) || { events: [], truncated: false };
+    const entry = this._failures.get(handle) || { events: [], droppedAt: null };
     this._failures.delete(handle);
     entry.events = entry.events.filter(event => now - event.at <= this._maxAgeMs);
     entry.events.push({
@@ -64,11 +62,13 @@ export class RecoveryLedger {
       at: now,
     });
     if (entry.events.length > this._maxFailures) {
-      entry.events.splice(0, entry.events.length - this._maxFailures);
-      entry.truncated = true;
+      const dropped = entry.events.splice(0, entry.events.length - this._maxFailures);
+      entry.droppedAt = Math.max(entry.droppedAt ?? -Infinity, ...dropped.map(event => event.at));
     }
     this._failures.set(handle, entry);
-    this._bound(this._failures);
+    while (this._failures.size > this._maxEntries) {
+      this._failures.delete(this._failures.keys().next().value);
+    }
   }
 
   /** The one account whose failure ended this child's last attempts, or null. */
@@ -78,9 +78,10 @@ export class RecoveryLedger {
     const now = this._now();
     const newest = entry.events[entry.events.length - 1];
     if (now - newest.at > this._maxAgeMs) return null;
+    // A failure dropped at the cap inside the overlap window could have been
+    // another account: refuse. One dropped long before does not matter.
+    if (entry.droppedAt !== null && newest.at - entry.droppedAt <= this._overlapMs) return null;
     const overlapping = entry.events.filter(event => newest.at - event.at <= this._overlapMs);
-    // Evidence dropped at the cap may have been inside the window: refuse.
-    if (entry.truncated && overlapping.length === entry.events.length) return null;
     const accounts = new Set(overlapping.map(event => event.accountUuid));
     if (accounts.size !== 1 || overlapping.some(event => event.status === 0)) return null;
     return newest.accountUuid;
@@ -91,31 +92,9 @@ export class RecoveryLedger {
     this._failures.delete(handle);
     this._consumed.delete(handle);
     this._consumed.set(handle, this._now());
-    this._bound(this._consumed);
-  }
-
-  /** Exclude `accountUuid` from the first dispatch made with `nextHandle`. */
-  excludeOnFirstDispatch(nextHandle, accountUuid) {
-    if (typeof nextHandle !== 'string' || nextHandle.length === 0) return;
-    this._exclusions.delete(nextHandle);
-    this._exclusions.set(nextHandle, { accountUuid, at: this._now() });
-    this._bound(this._exclusions);
-  }
-
-  /** Account UUID to exclude for a request with this handle, or null. */
-  firstDispatchExclusion(handle) {
-    const entry = this._exclusions.get(handle);
-    if (!entry) return null;
-    if (this._now() - entry.at > this._maxAgeMs) {
-      this._exclusions.delete(handle);
-      return null;
+    while (this._consumed.size > this._maxEntries) {
+      this._consumed.delete(this._consumed.keys().next().value);
     }
-    return entry.accountUuid;
-  }
-
-  /** The first dispatch for this handle got an upstream answer. */
-  dispatched(handle) {
-    this._exclusions.delete(handle);
   }
 
   _isConsumed(handle, now) {
@@ -128,10 +107,6 @@ export class RecoveryLedger {
     return true;
   }
 
-  _bound(map) {
-    while (map.size > this._maxEntries) map.delete(map.keys().next().value);
-  }
-
   get size() {
     return this._failures.size;
   }
@@ -140,10 +115,8 @@ export class RecoveryLedger {
 /**
  * /teamclaude/rotate for a v2 marker. Returns `{ status, body }`.
  * 409 attribution_unknown when the ledger cannot name one failed account.
- * `nextHandle` (optional) is the handle the launcher will give the resumed
- * child; its first dispatch then excludes the failed account.
  */
-export function rotateForHandle(ledger, accountManager, handle, nextHandle = null) {
+export function rotateForHandle(ledger, accountManager, handle) {
   const failedAccountUuid = ledger.failedAccountUuid(handle);
   if (failedAccountUuid === null) {
     return {
@@ -165,6 +138,5 @@ export function rotateForHandle(ledger, accountManager, handle, nextHandle = nul
     };
   }
   ledger.consume(handle);
-  if (nextHandle !== null) ledger.excludeOnFirstDispatch(nextHandle, failedAccountUuid);
   return { status: 200, body: { ...result, handle } };
 }

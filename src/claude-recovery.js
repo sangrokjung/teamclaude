@@ -1097,8 +1097,8 @@ export async function runClaudeWithRecovery({
   let suppressNextContinuationPrompt = false;
   let nextEnv = childEnv;
   // A handle belongs to one child: a resume that did not get a new marker
-  // (timeout, connection loss, fleet wait) gets a fresh handle, while a
-  // rotation's new marker (whose handle the proxy already knows) is kept.
+  // (timeout, connection loss, fleet wait) gets a fresh handle right before
+  // spawning, while a rotation's new marker already carries a fresh one.
   let lastSpawnedToken = null;
   let fleetRecoveryClaim = null;
   let fleetRecoveryClaimSessionId = null;

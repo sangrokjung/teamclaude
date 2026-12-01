@@ -185,25 +185,16 @@ test('recovery ledger names one failed account and never guesses between overlap
   assert.equal(ledger.failedAccountUuid('o'), null);
 });
 
-test('a rotated handle is closed, and the next handle excludes the failed account once', () => {
-  let now = 1_000;
-  const ledger = new RecoveryLedger({ now: () => now });
+test('a rotated handle is closed for late responses', () => {
+  const ledger = new RecoveryLedger();
   ledger.record('h', 'uuid-a', 401);
   ledger.consume('h');
   assert.equal(ledger.failedAccountUuid('h'), null);
   ledger.record('h', 'uuid-a', 403);
   assert.equal(ledger.failedAccountUuid('h'), null, 'a late response cannot revive a consumed handle');
-
-  ledger.excludeOnFirstDispatch('next', 'uuid-a');
-  assert.equal(ledger.firstDispatchExclusion('next'), 'uuid-a');
-  ledger.dispatched('next');
-  assert.equal(ledger.firstDispatchExclusion('next'), null);
-  ledger.excludeOnFirstDispatch('later', 'uuid-a');
-  now += 10 * 60 * 1000 + 1;
-  assert.equal(ledger.firstDispatchExclusion('later'), null, 'exclusions expire');
 });
 
-test('recovery ledger is bounded and refuses when evidence was dropped', () => {
+test('recovery ledger is bounded and refuses only when dropped evidence overlaps', () => {
   const ledger = new RecoveryLedger({ maxEntries: 2 });
   ledger.record('h1', 'uuid-a', 429);
   ledger.record('h2', 'uuid-a', 429);
@@ -217,6 +208,15 @@ test('recovery ledger is bounded and refuses when evidence was dropped', () => {
   small.record('h', 'uuid-a', 401);
   small.record('h', 'uuid-a', 401);
   assert.equal(small.failedAccountUuid('h'), null, 'a dropped failure may have been another account');
+
+  // 17 failures overflow the default cap, then everything expires; a later
+  // single failure is attributed like on an empty ledger.
+  let now = 1_000_000;
+  const overflowed = new RecoveryLedger({ now: () => now });
+  for (let i = 0; i < 17; i++) overflowed.record('h', 'uuid-a', 429);
+  now += 10 * 60 * 1000 + 1;
+  overflowed.record('h', 'uuid-b', 401);
+  assert.equal(overflowed.failedAccountUuid('h'), 'uuid-b');
 });
 
 test('status advertises v2 support only to the identity caller', async t => {
@@ -306,94 +306,6 @@ test('rotate refuses when two accounts failed for the same child at about the sa
   const result = await rotate(port, token);
   assert.equal(result.status, 409);
   assert.equal(result.body.error.type, 'attribution_unknown');
-});
-
-async function rotateWithNext(port, token, nextHandle) {
-  const response = await fetch(`http://127.0.0.1:${port}/teamclaude/rotate`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${token}`,
-      'x-api-key': 'fixture-proxy-key',
-      'x-teamclaude-next-recovery-handle': nextHandle,
-    },
-  });
-  return { status: response.status, body: await response.json() };
-}
-
-for (const scenario of [
-  { name: 'the replacement account is free', busyB: false },
-  { name: 'the replacement account is full, so it waits for it', busyB: true },
-]) {
-  test(`after a v2 rotation the resumed child does not go back to the failed home account: ${scenario.name}`, async t => {
-    const { manager } = makeManager(['a', 'b']);
-    const behavior = { 'fixture-a': 'busy' };
-    const seen = [];
-    const upstream = http.createServer((req, res) => {
-      const key = req.headers.authorization?.replace(/^Bearer /, '');
-      seen.push(key);
-      if (behavior[key] === 'busy') {
-        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
-        res.end('{"type":"error","error":{"type":"rate_limit_error","message":"busy"}}');
-        return;
-      }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end('{"ok":true}');
-    });
-    const upstreamPort = await listen(upstream);
-    t.after(() => close(upstream));
-    const port = await startProxy(t, manager, upstreamPort, {
-      rateLimitFailovers: 0,
-      overflowQueueTimeoutMs: 5_000,
-    });
-    const send = token => fetch(`http://127.0.0.1:${port}/v1/messages`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-        'x-claude-code-session-id': 'session-1',
-      },
-      body: JSON.stringify({ model: MODEL, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }),
-    });
-
-    const first = v2Token('uuid-a');
-    assert.equal((await send(first)).status, 429);
-    assert.deepEqual(seen, ['fixture-a']);
-    const nextHandle = newClaudeRecoveryHandle();
-    const rotation = await rotateWithNext(port, first, nextHandle);
-    assert.equal(rotation.status, 200, JSON.stringify(rotation.body));
-    assert.equal(rotation.body.previousAccountUuid, 'uuid-a');
-
-    // A is healthy and idle again, and it is still this session's affinity home.
-    delete behavior['fixture-a'];
-    let heldB = null;
-    if (scenario.busyB) {
-      heldB = await manager.acquireAccount(new Set([manager.accounts[0]]), 0, null, null, MODEL);
-      assert.equal(heldB.accountUuid, 'uuid-b');
-    }
-    const resumed = send(v2Token(rotation.body.currentAccountUuid, nextHandle));
-    if (heldB) {
-      for (let i = 0; i < 100 && manager._waiters.length === 0; i++) {
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-      assert.equal(manager._waiters.length, 1, 'the resumed request waits for B');
-      assert.deepEqual(seen, ['fixture-a'], 'and does not fall back to A');
-      manager.releaseAccount(heldB);
-    }
-    assert.equal((await resumed).status, 200);
-    assert.deepEqual(seen, ['fixture-a', 'fixture-b'], 'the resumed request is dispatched on B');
-
-    // Only the first dispatch is constrained: later requests route normally.
-    assert.equal((await send(v2Token('uuid-b', nextHandle))).status, 200);
-  });
-}
-
-test('rotate rejects a malformed next handle', async t => {
-  const { manager } = makeManager(['a', 'b']);
-  const upstream = await startUpstream(t);
-  const port = await startProxy(t, manager, upstream.port);
-  const result = await rotateWithNext(port, v2Token('uuid-a'), 'not-a-handle');
-  assert.equal(result.status, 400);
-  assert.equal(manager.currentIndex, 0);
 });
 
 test('rotate refuses without an attributable failure and leaves the account alone', async t => {
