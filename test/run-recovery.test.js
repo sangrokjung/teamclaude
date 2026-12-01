@@ -1880,7 +1880,14 @@ if (sessionFlag >= 0) {
   const dir = join(process.env.HOME, '.claude', 'projects', 'fake');
   mkdirSync(dir, { recursive: true });
   const timeout = process.env.FAKE_RECORD === 'timeout';
-  writeFileSync(join(dir, args[sessionFlag + 1] + '.jsonl'), JSON.stringify(timeout ? {
+  const lost = process.env.FAKE_RECORD === 'connection';
+  writeFileSync(join(dir, args[sessionFlag + 1] + '.jsonl'), JSON.stringify(lost ? {
+    type: 'assistant',
+    cwd: process.cwd(),
+    isApiErrorMessage: true,
+    error: 'server_error',
+    message: 'Unable to connect to API (ConnectionRefused)',
+  } : timeout ? {
     type: 'assistant',
     cwd: process.cwd(),
     isApiErrorMessage: true,
@@ -1911,9 +1918,10 @@ if (sessionFlag >= 0) {
 function v2ControlServer(state, rotateAuth) {
   return http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/teamclaude/status') {
+      const advertise = state.supervisorHeader && !state.rolledBack;
       res.writeHead(200, {
         'content-type': 'application/json',
-        ...(state.supervisorHeader ? { 'x-teamclaude-recovery-handles': '1' } : {}),
+        ...(advertise ? { 'x-teamclaude-recovery-handles': '1' } : {}),
       });
       res.end(JSON.stringify({
         switchThreshold: 0.98,
@@ -2070,3 +2078,31 @@ test('real run gives a child resumed without rotation its own handle', async t =
   assert.equal(after.accountUuid, before.accountUuid);
   assert.notEqual(after.handle, before.handle);
 });
+
+for (const scenario of [
+  { name: 'a confirmed pre-v2 proxy gives the new child v1', rolledBack: true, expectV1: true },
+  { name: 'a proxy that still supports v2 keeps v2', rolledBack: false, expectV1: false },
+]) {
+  test(`real run after a connection recovery: ${scenario.name}`, async t => {
+    const { state, rotateAuth, claudeCalls, run } = await v2RunFixture(t);
+    // The proxy is (or is not) rolled back once the first child has started.
+    const watcher = setInterval(async () => {
+      if ((await jsonLines(claudeCalls).catch(() => [])).length > 0) {
+        state.rolledBack = scenario.rolledBack;
+        clearInterval(watcher);
+      }
+    }, 5);
+    t.after(() => clearInterval(watcher));
+    const result = await run({ FAKE_RECORD: 'connection' });
+    const calls = await jsonLines(claudeCalls);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(calls.length, 2);
+    assertV2Marker(calls[0].oauthValue, 'uuid-a');
+    if (scenario.expectV1) {
+      assert.equal(calls[1].oauthValue, recoveryToken('uuid-a'));
+    } else {
+      assertV2Marker(calls[1].oauthValue, 'uuid-a');
+    }
+    assert.equal(rotateAuth.length, 0);
+  });
+}

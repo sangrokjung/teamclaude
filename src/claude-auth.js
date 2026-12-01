@@ -56,6 +56,16 @@ export function withFreshRecoveryHandle(env) {
   };
 }
 
+// The v1 form of an own v2 marker (same account, no handle) for a child that
+// must talk to a proxy known NOT to accept v2. Anything else is returned as-is.
+export function withV1RecoveryMarker(env) {
+  const token = env?.CLAUDE_CODE_OAUTH_TOKEN;
+  const marker = typeof token === 'string' ? parseClaudeRecoveryMarker(`Bearer ${token}`) : null;
+  if (!marker || marker.handle === null) return env;
+  const encodedAccount = Buffer.from(marker.accountUuid, 'utf8').toString('base64url');
+  return { ...env, CLAUDE_CODE_OAUTH_TOKEN: `${RECOVERY_OAUTH_PREFIX}${encodedAccount}` };
+}
+
 export function buildClaudeRecoveryEnv(baseEnv, accountUuid, handle = null) {
   let baseUrl;
   try {

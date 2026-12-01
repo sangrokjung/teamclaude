@@ -3301,11 +3301,21 @@ async function runCommand(clientArgsOverride = null) {
       waitForConnectionRecovery: async ({ childEnv: recoveryEnv }) => {
         const recovered = await waitForClaudeProxyRecovery(runtimeConfig);
         runtimeConfig.proxy.port = recovered.port;
+        // Whether the proxy we came back to accepts v2 markers. The marker
+        // itself is not touched here (a usage-limit rotation still needs the
+        // failed child's handle); the recovery loop downgrades only the next
+        // child, and only on a confirmed 'v1'.
+        let recoveryMarkerSupport = 'unknown';
+        try {
+          const probe = await fetchRecoveryStatus(runtimeConfig, recovered.port);
+          if (probe) recoveryMarkerSupport = probe.handles ? 'v2' : 'v1';
+        } catch {}
         return {
           childEnv: {
             ...recoveryEnv,
             ANTHROPIC_BASE_URL: `http://localhost:${recovered.port}`,
           },
+          recoveryMarkerSupport,
         };
       },
       spawnClaude: (recoveryArgs, recoveryEnv) => spawn(claudeBin, recoveryArgs, {

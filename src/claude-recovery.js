@@ -10,7 +10,7 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { parseClaudeRecoveryMarker, withFreshRecoveryHandle } from './claude-auth.js';
+import { parseClaudeRecoveryMarker, withFreshRecoveryHandle, withV1RecoveryMarker } from './claude-auth.js';
 import { modelQuotaLabel } from './account-manager.js';
 import { attemptCloudHandoff } from './cloud-handoff.js';
 import { redactSecrets } from './secrets.js';
@@ -1100,6 +1100,15 @@ export async function runClaudeWithRecovery({
   // (timeout, connection loss, fleet wait) gets a fresh handle right before
   // spawning, while a rotation's new marker already carries a fresh one.
   let lastSpawnedToken = null;
+  // A connection recovery reports whether the proxy it reached accepts v2
+  // markers ('v2' | 'v1' | 'unknown'). Only a confirmed 'v1' changes anything,
+  // and only for the NEXT child: the marker a rotation of the failed child
+  // uses is never rewritten, and nothing waits on the network at spawn time.
+  let respawnAsV1 = false;
+  const noteMarkerSupport = result => {
+    if (result?.recoveryMarkerSupport === 'v1') respawnAsV1 = true;
+    else if (result?.recoveryMarkerSupport === 'v2') respawnAsV1 = false;
+  };
   let fleetRecoveryClaim = null;
   let fleetRecoveryClaimSessionId = null;
   let fleetRecoveryReleasePromise = null;
@@ -1318,6 +1327,7 @@ export async function runClaudeWithRecovery({
       if (lastSpawnedToken !== null && nextEnv?.CLAUDE_CODE_OAUTH_TOKEN === lastSpawnedToken) {
         nextEnv = withFreshRecoveryHandle(nextEnv);
       }
+      if (respawnAsV1) nextEnv = withV1RecoveryMarker(nextEnv);
       lastSpawnedToken = nextEnv?.CLAUDE_CODE_OAUTH_TOKEN ?? null;
       child = spawnClaude(launchArgs, nextEnv);
       exitPromise = childExit(child);
@@ -1400,6 +1410,7 @@ export async function runClaudeWithRecovery({
           sessionId,
           childEnv: nextEnv,
         });
+        noteMarkerSupport(recovery);
         if (recovery?.childEnv && typeof recovery.childEnv === 'object') {
           nextEnv = recovery.childEnv;
         }
@@ -1605,6 +1616,7 @@ export async function runClaudeWithRecovery({
             sessionId,
             childEnv: nextEnv,
           });
+          noteMarkerSupport(proxyRecovery);
           if (proxyRecovery?.childEnv && typeof proxyRecovery.childEnv === 'object') {
             nextEnv = proxyRecovery.childEnv;
           }
