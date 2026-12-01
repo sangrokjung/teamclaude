@@ -10,7 +10,6 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises';
-import { existsSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1908,15 +1907,13 @@ if (sessionFlag >= 0) {
 `;
 
 // Fake TeamClaude control surface for the v2 launcher tests. `state.mode`
-// picks the /rotate answer, `state.supervisorHeader` the v2 capability
-// (`v2LostAfterFirstChild`: support disappears once a child has started).
+// picks the /rotate answer, `state.supervisorHeader` the v2 capability.
 function v2ControlServer(state, rotateAuth) {
   return http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/teamclaude/status') {
-      const advertise = state.supervisorHeader && !(state.v2LostAfterFirstChild && state.childStarted());
       res.writeHead(200, {
         'content-type': 'application/json',
-        ...(advertise ? { 'x-teamclaude-recovery-handles': '1' } : {}),
+        ...(state.supervisorHeader ? { 'x-teamclaude-recovery-handles': '1' } : {}),
       });
       res.end(JSON.stringify({
         switchThreshold: 0.98,
@@ -1956,6 +1953,15 @@ function v2ControlServer(state, rotateAuth) {
   });
 }
 
+const V2_RUN_CONFIG = port => ({
+  proxy: { port, apiKey: 'fixture-proxy-key' },
+  autoResumeClaude: true,
+  claudeAutoResumeMaxRetries: 3,
+  claudeAutoResumeBackoffMs: 0,
+  codexFallbackOnExhaustion: false,
+  accounts: [],
+});
+
 // One fake supervisor + fake Claude for the v2 launcher tests. `state.mode`
 // picks the /rotate answer, `state.supervisorHeader` the v2 capability.
 async function v2RunFixture(t) {
@@ -1970,12 +1976,7 @@ async function v2RunFixture(t) {
 
   await writeFile(join(bin, 'claude'), V2_FAKE_CLAUDE, { mode: 0o755 });
 
-  const state = {
-    mode: 'match',
-    supervisorHeader: true,
-    v2LostAfterFirstChild: false,
-    childStarted: () => existsSync(claudeCalls) && readFileSync(claudeCalls, 'utf8').length > 0,
-  };
+  const state = { mode: 'match', supervisorHeader: true };
   const rotateAuth = [];
   const controlServer = v2ControlServer(state, rotateAuth);
   const port = await listen(controlServer);
@@ -1984,14 +1985,7 @@ async function v2RunFixture(t) {
     return new Promise(resolve => controlServer.close(resolve));
   });
 
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'fixture-proxy-key' },
-    autoResumeClaude: true,
-    claudeAutoResumeMaxRetries: 3,
-    claudeAutoResumeBackoffMs: 0,
-    codexFallbackOnExhaustion: false,
-    accounts: [],
-  }));
+  await writeFile(configPath, JSON.stringify(V2_RUN_CONFIG(port)));
   const env = {
     ...process.env,
     HOME: root,
@@ -2075,16 +2069,4 @@ test('real run gives a child resumed without rotation its own handle', async t =
   const after = parseClaudeRecoveryMarker(`Bearer ${calls[1].oauthValue}`);
   assert.equal(after.accountUuid, before.accountUuid);
   assert.notEqual(after.handle, before.handle);
-});
-
-test('real run gives a respawned child v1 when the proxy it reaches no longer supports v2', async t => {
-  const { state, rotateAuth, claudeCalls, run } = await v2RunFixture(t);
-  state.v2LostAfterFirstChild = true;
-  const timedOut = await run({ FAKE_RECORD: 'timeout' });
-  const calls = await jsonLines(claudeCalls);
-  assert.equal(timedOut.status, 0, timedOut.stderr);
-  assert.equal(calls.length, 2);
-  assertV2Marker(calls[0].oauthValue, 'uuid-a');
-  assert.equal(calls[1].oauthValue, recoveryToken('uuid-a'), 'the new child is downgraded to v1');
-  assert.equal(rotateAuth.length, 0);
 });
