@@ -2906,6 +2906,21 @@ async function fetchRecoveryStatus(config, port) {
   return { status, handles: supervisorHandles && status?.recoveryHandles === 1 };
 }
 
+// The account a fresh marker names. Normally the proxy's current account.
+// When that account has no UUID (an API key is the only one left, 2026-12-02)
+// a v1 marker cannot be built and the child would start with no credential
+// ("Not logged in"). A v2 marker does not pin, so any enabled account with a
+// UUID will do (active ones first); v1 still needs the current account.
+function seedAccountUuid(probe) {
+  const current = probe?.status?.currentAccountUuid;
+  if (typeof current === 'string' && current.length > 0) return current;
+  if (!probe?.handles || !Array.isArray(probe.status?.accounts)) return null;
+  const named = probe.status.accounts.filter(a => typeof a?.accountUuid === 'string'
+    && a.accountUuid.length > 0 && a.enabled !== false);
+  const pick = named.find(a => a.status === 'active') || named[0];
+  return pick ? pick.accountUuid : null;
+}
+
 async function seedClaudeRecoveryAccount(config, childEnv) {
   const inherited = Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN')
     ? parseClaudeRecoveryMarker(`Bearer ${childEnv.CLAUDE_CODE_OAUTH_TOKEN}`)
@@ -2931,8 +2946,8 @@ async function seedClaudeRecoveryAccount(config, childEnv) {
     ).CLAUDE_CODE_OAUTH_TOKEN;
     return;
   }
-  const uuid = probe?.status?.currentAccountUuid;
-  if (typeof uuid !== 'string' || uuid.length === 0) return;
+  const uuid = seedAccountUuid(probe);
+  if (uuid === null) return;
   // v2 gets a per-launch handle instead of a pin; otherwise keep v1.
   childEnv.CLAUDE_CODE_OAUTH_TOKEN = buildClaudeRecoveryEnv(
     childEnv,

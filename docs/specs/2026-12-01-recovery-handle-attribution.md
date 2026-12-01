@@ -40,6 +40,8 @@ v2 표지 요청은 `ctx.preferredAccountUuid = null`, `ctx.recoveryHandle = han
 - `confirmedAccountRotation`: v2면 이전 표지의 handle과 `recovery.handle`이 같고, 새 표지 UUID가 `currentAccountUuid`이며 새 handle이 이전과 다를 때만 인정. v1은 지금 조건 그대로.
 - `refreshLaunchModelOptions`는 v2 표지의 UUID를 그대로 쓴다.
 
+- (2026-12-02 추가) 현재 계정에 UUID가 없으면(구독이 모두 소진돼 UUID 없는 API 키 계정만 남은 경우) v1 표지를 만들 수 없어 자식이 자격 증명 없이 떠 "Not logged in"으로 끝났다(02시 실측: usable 1/41, 현재 계정 API 키). v2를 지원하는 프록시면 표지는 고정하지 않으므로, UUID가 있는 켜진 계정 하나(active 우선)로 v2 표지를 심는다(`seedAccountUuid`). v1 전용 프록시에서는 소진 계정에 고정될 뿐이라 지금처럼 심지 않는다.
+
 ### R6. status 능력 표시
 
 워커는 `/teamclaude/status` 신원 포함 응답(실행기가 쓰는 것)에 `recoveryHandles: 1`을 넣고, supervisor는 인증을 통과한 status 응답에 헤더 `x-teamclaude-recovery-handles: 1`을 붙인다. 화면 소비자(CLI·TUI·메뉴바)는 읽지 않는다.
