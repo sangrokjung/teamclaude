@@ -1865,19 +1865,9 @@ appendFileSync(process.env.FAKE_CODEX_CALLS, JSON.stringify({
   }
 });
 
-// One fake supervisor + fake Claude for the v2 launcher tests. `state.mode`
-// picks the /rotate answer, `state.supervisorHeader` the v2 capability.
-async function v2RunFixture(t) {
-  const root = await mkdtemp(join(tmpdir(), 'teamclaude-run-v2-rotation-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const bin = join(root, 'bin');
-  const project = join(root, 'project');
-  const configPath = join(root, 'config.json');
-  const claudeCalls = join(root, 'claude-calls.jsonl');
-  await mkdir(bin);
-  await mkdir(project);
-
-  const fakeClaude = `#!/usr/bin/env node
+// Fake Claude for the v2 launcher tests: a new session writes a Login expired
+// (or, with FAKE_RECORD=timeout, a timeout) record; a resume exits 0.
+const V2_FAKE_CLAUDE = `#!/usr/bin/env node
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const args = process.argv.slice(2);
@@ -1915,7 +1905,20 @@ if (sessionFlag >= 0) {
   setTimeout(() => process.exit(0), 20);
 }
 `;
-  await writeFile(join(bin, 'claude'), fakeClaude, { mode: 0o755 });
+
+// One fake supervisor + fake Claude for the v2 launcher tests. `state.mode`
+// picks the /rotate answer, `state.supervisorHeader` the v2 capability.
+async function v2RunFixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'teamclaude-run-v2-rotation-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin');
+  const project = join(root, 'project');
+  const configPath = join(root, 'config.json');
+  const claudeCalls = join(root, 'claude-calls.jsonl');
+  await mkdir(bin);
+  await mkdir(project);
+
+  await writeFile(join(bin, 'claude'), V2_FAKE_CLAUDE, { mode: 0o755 });
 
   const state = { mode: 'match', supervisorHeader: true };
   const rotateAuth = [];
