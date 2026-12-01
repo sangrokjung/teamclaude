@@ -2906,6 +2906,20 @@ async function fetchRecoveryStatus(config, port) {
   return { status, handles: supervisorHandles && status?.recoveryHandles === 1 };
 }
 
+// Before a respawn the proxy may be a different (older) build: an own v2
+// marker is kept only while that proxy still accepts v2, otherwise the new
+// child gets v1 for the same account. Other credentials pass through.
+async function renegotiateRecoveryMarker(config, childEnv) {
+  const token = childEnv?.CLAUDE_CODE_OAUTH_TOKEN;
+  const marker = typeof token === 'string' ? parseClaudeRecoveryMarker(`Bearer ${token}`) : null;
+  if (!marker || marker.handle === null) return childEnv;
+  let probe = null;
+  try {
+    probe = await fetchRecoveryStatus(config, config.proxy.port);
+  } catch {}
+  return probe?.handles ? childEnv : buildClaudeRecoveryEnv(childEnv, marker.accountUuid, null);
+}
+
 async function seedClaudeRecoveryAccount(config, childEnv) {
   const inherited = Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN')
     ? parseClaudeRecoveryMarker(`Bearer ${childEnv.CLAUDE_CODE_OAUTH_TOKEN}`)
@@ -3308,6 +3322,7 @@ async function runCommand(clientArgsOverride = null) {
           },
         };
       },
+      prepareRespawnEnv: recoveryEnv => renegotiateRecoveryMarker(runtimeConfig, recoveryEnv),
       spawnClaude: (recoveryArgs, recoveryEnv) => spawn(claudeBin, recoveryArgs, {
         stdio: 'inherit',
         env: recoveryEnv,

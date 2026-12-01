@@ -1042,6 +1042,7 @@ export async function runClaudeWithRecovery({
   recoverLoginExpired,
   recoverLimit,
   waitForConnectionRecovery,
+  prepareRespawnEnv,
   resolveSessionId,
   sessionResolveTimeoutMs = 5000,
   sessionResolvePollIntervalMs = 50,
@@ -1314,9 +1315,15 @@ export async function runClaudeWithRecovery({
     let exitPromise;
     try {
       // Every child gets its own handle, so a resume never reuses the handle
-      // whose failures the previous child left in the proxy's ledger.
-      if (lastSpawnedToken !== null && nextEnv?.CLAUDE_CODE_OAUTH_TOKEN === lastSpawnedToken) {
-        nextEnv = withFreshRecoveryHandle(nextEnv);
+      // whose failures the previous child left in the proxy's ledger. A
+      // respawn also re-checks the marker against the proxy it now reaches;
+      // only the NEW child's environment changes, never the marker a
+      // rotation of the previous child was already decided with.
+      if (lastSpawnedToken !== null) {
+        if (nextEnv?.CLAUDE_CODE_OAUTH_TOKEN === lastSpawnedToken) {
+          nextEnv = withFreshRecoveryHandle(nextEnv);
+        }
+        if (typeof prepareRespawnEnv === 'function') nextEnv = await prepareRespawnEnv(nextEnv);
       }
       lastSpawnedToken = nextEnv?.CLAUDE_CODE_OAUTH_TOKEN ?? null;
       child = spawnClaude(launchArgs, nextEnv);
