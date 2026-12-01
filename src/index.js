@@ -94,7 +94,9 @@ import {
 import {
   buildClaudeRecoveryEnv,
   hasClaudeRecoveryMarker,
+  newClaudeRecoveryHandle,
   parseClaudeRecoveryAccount,
+  parseClaudeRecoveryMarker,
 } from './claude-auth.js';
 import { refreshClaudeModelOptions } from './claude-model-options.js';
 import {
@@ -2903,18 +2905,23 @@ async function seedClaudeRecoveryAccount(config, childEnv) {
     const status = await response.json();
     if (typeof status?.currentAccountUuid !== 'string'
         || status.currentAccountUuid.length === 0) return;
+    // A proxy that understands v2 markers gets a per-launch handle instead of
+    // a pin; an older proxy would reject it, so it keeps the v1 marker.
     childEnv.CLAUDE_CODE_OAUTH_TOKEN = buildClaudeRecoveryEnv(
       childEnv,
       status.currentAccountUuid,
+      status.recoveryHandles === 1 ? newClaudeRecoveryHandle() : null,
     ).CLAUDE_CODE_OAUTH_TOKEN;
   } catch {}
 }
 
 async function recoverExpiredClaudeLogin(config, childEnv) {
   const recoveryToken = childEnv?.CLAUDE_CODE_OAUTH_TOKEN;
-  const failedAccountUuid = parseClaudeRecoveryAccount(
+  const marker = parseClaudeRecoveryMarker(
     typeof recoveryToken === 'string' ? `Bearer ${recoveryToken}` : null,
   );
+  const failedAccountUuid = marker?.accountUuid ?? null;
+  const handle = marker?.handle ?? null;
   const headers = {};
   if (config.proxy.apiKey) headers['x-api-key'] = config.proxy.apiKey;
   if (failedAccountUuid) headers.authorization = `Bearer ${recoveryToken}`;
@@ -2931,6 +2938,11 @@ async function recoverExpiredClaudeLogin(config, childEnv) {
       && result?.error?.type === 'no_alternative_account') {
     return { rotated: false, reason: 'no-alternative-account' };
   }
+  // v2: the proxy could not tie the failure to an account — never guess.
+  if (response.status === 409
+      && result?.error?.type === 'attribution_unknown') {
+    return { rotated: false, reason: 'rotation-unavailable' };
+  }
   if (!response.ok) return { rotated: false, reason: 'rotation-unavailable' };
   if (result?.rotated !== true
       || typeof result.previousAccount !== 'string'
@@ -2939,16 +2951,25 @@ async function recoverExpiredClaudeLogin(config, childEnv) {
       || typeof result.currentAccountUuid !== 'string'
       || result.previousAccount === result.currentAccount
       || result.previousAccountUuid === result.currentAccountUuid
-      || (failedAccountUuid && result.previousAccountUuid !== failedAccountUuid)) {
+      || (handle === null && failedAccountUuid
+        && result.previousAccountUuid !== failedAccountUuid)
+      || (handle !== null && result.handle !== handle)) {
     return { rotated: false, reason: 'rotation-unavailable' };
   }
+  // v2: the proxy attributed the failure (previousAccountUuid may differ from
+  // the marker's account); the resumed child gets a fresh handle.
   return {
     rotated: true,
     previousAccount: result.previousAccount,
     previousAccountUuid: result.previousAccountUuid,
     currentAccount: result.currentAccount,
     currentAccountUuid: result.currentAccountUuid,
-    childEnv: buildClaudeRecoveryEnv(childEnv, result.currentAccountUuid),
+    ...(handle === null ? {} : { handle }),
+    childEnv: buildClaudeRecoveryEnv(
+      childEnv,
+      result.currentAccountUuid,
+      handle === null ? null : newClaudeRecoveryHandle(),
+    ),
   };
 }
 

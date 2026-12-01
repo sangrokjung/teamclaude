@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 const RECOVERY_OAUTH_PREFIX = 'teamclaude-local-recovery:';
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
@@ -7,22 +8,40 @@ export function hasClaudeRecoveryMarker(authorization) {
     /^bearer[ \t]+teamclaude-local-recovery:/i.test(value.trimStart()));
 }
 
-export function parseClaudeRecoveryAccount(authorization) {
+const RECOVERY_HANDLE_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+
+// v1 marker: `teamclaude-local-recovery:<base64url(uuid)>` pins requests to that
+// account. v2 marker: `...:<base64url(uuid)>.<handle>` carries a per-launch
+// 16-byte handle the proxy uses only to attribute failures for /rotate; it
+// does not pin routing (docs/specs/2026-12-01-recovery-handle-attribution.md).
+export function parseClaudeRecoveryMarker(authorization) {
   const bearerPrefix = `Bearer ${RECOVERY_OAUTH_PREFIX}`;
   if (typeof authorization !== 'string' || !authorization.startsWith(bearerPrefix)) {
     return null;
   }
-  const encoded = authorization.slice(bearerPrefix.length);
+  const body = authorization.slice(bearerPrefix.length);
+  const dot = body.indexOf('.');
+  const encoded = dot === -1 ? body : body.slice(0, dot);
+  const handle = dot === -1 ? null : body.slice(dot + 1);
+  if (handle !== null && !RECOVERY_HANDLE_PATTERN.test(handle)) return null;
   if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
   const accountUuid = Buffer.from(encoded, 'base64url').toString('utf8');
   if (!accountUuid
       || Buffer.from(accountUuid, 'utf8').toString('base64url') !== encoded) {
     return null;
   }
-  return accountUuid;
+  return { accountUuid, handle };
 }
 
-export function buildClaudeRecoveryEnv(baseEnv, accountUuid) {
+export function parseClaudeRecoveryAccount(authorization) {
+  return parseClaudeRecoveryMarker(authorization)?.accountUuid ?? null;
+}
+
+export function newClaudeRecoveryHandle() {
+  return randomBytes(16).toString('base64url');
+}
+
+export function buildClaudeRecoveryEnv(baseEnv, accountUuid, handle = null) {
   let baseUrl;
   try {
     baseUrl = new URL(baseEnv?.ANTHROPIC_BASE_URL);
@@ -43,11 +62,15 @@ export function buildClaudeRecoveryEnv(baseEnv, accountUuid) {
   if (typeof accountUuid !== 'string' || accountUuid.length === 0) {
     throw new Error('Claude recovery requires a selected account');
   }
+  if (handle !== null && !RECOVERY_HANDLE_PATTERN.test(handle)) {
+    throw new Error('Claude recovery handle is malformed');
+  }
 
   const recoveryEnv = { ...baseEnv };
   delete recoveryEnv.ANTHROPIC_API_KEY;
   delete recoveryEnv.ANTHROPIC_AUTH_TOKEN;
   const encodedAccount = Buffer.from(accountUuid, 'utf8').toString('base64url');
-  recoveryEnv.CLAUDE_CODE_OAUTH_TOKEN = RECOVERY_OAUTH_PREFIX + encodedAccount;
+  recoveryEnv.CLAUDE_CODE_OAUTH_TOKEN = RECOVERY_OAUTH_PREFIX + encodedAccount
+    + (handle === null ? '' : `.${handle}`);
   return recoveryEnv;
 }

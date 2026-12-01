@@ -10,7 +10,7 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { parseClaudeRecoveryAccount } from './claude-auth.js';
+import { parseClaudeRecoveryMarker } from './claude-auth.js';
 import { modelQuotaLabel } from './account-manager.js';
 import { attemptCloudHandoff } from './cloud-handoff.js';
 import { redactSecrets } from './secrets.js';
@@ -61,15 +61,27 @@ function confirmedAccountRotation(recovery, childEnv) {
     return false;
   }
   const recoveryToken = childEnv?.CLAUDE_CODE_OAUTH_TOKEN;
-  const previousMarker = parseClaudeRecoveryAccount(
+  const previousMarker = parseClaudeRecoveryMarker(
     typeof recoveryToken === 'string' ? `Bearer ${recoveryToken}` : null,
   );
   const currentRecoveryToken = recovery.childEnv.CLAUDE_CODE_OAUTH_TOKEN;
-  const currentMarker = parseClaudeRecoveryAccount(
+  const currentMarker = parseClaudeRecoveryMarker(
     typeof currentRecoveryToken === 'string' ? `Bearer ${currentRecoveryToken}` : null,
   );
-  return previousMarker === recovery.previousAccountUuid
-    && currentMarker === recovery.currentAccountUuid;
+  if (!previousMarker || !currentMarker
+      || currentMarker.accountUuid !== recovery.currentAccountUuid) {
+    return false;
+  }
+  if (previousMarker.handle === null) {
+    // v1: the marker named the failed account.
+    return currentMarker.handle === null
+      && previousMarker.accountUuid === recovery.previousAccountUuid;
+  }
+  // v2: the proxy attributed the failure to THIS launch's handle; the resumed
+  // child must carry a different, fresh handle.
+  return recovery.handle === previousMarker.handle
+    && typeof currentMarker.handle === 'string'
+    && currentMarker.handle !== previousMarker.handle;
 }
 
 function freshBlocked(utilization, reset, threshold) {
