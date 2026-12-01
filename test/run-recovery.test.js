@@ -1941,14 +1941,15 @@ function v2ControlServer(state, rotateAuth) {
       res.end(JSON.stringify({
         switchThreshold: 0.98,
         ...(identity ? {
-          currentAccount: 'account-a',
-          currentAccountUuid: state.nullUuid ? null : 'uuid-a',
+          currentAccount: state.apiKeyCurrent ? 'api-key' : 'account-a',
+          currentAccountUuid: state.nullUuid || state.apiKeyCurrent ? null : 'uuid-a',
         } : {}),
         // Like the real worker: the capability rides only on an identity answer.
         ...(state.rolledBack || !identity ? {} : { recoveryHandles: 1 }),
         accounts: [
-          { name: 'account-a', enabled: true, status: 'active', quota: {} },
-          { name: 'account-b', enabled: true, status: 'active', quota: {} },
+          { name: 'account-a', accountUuid: 'uuid-a', enabled: true, status: state.apiKeyCurrent ? 'error' : 'active', quota: {} },
+          { name: 'account-b', accountUuid: 'uuid-b', enabled: true, status: 'active', quota: {} },
+          ...(state.apiKeyCurrent ? [{ name: 'api-key', accountUuid: null, type: 'apikey', enabled: true, status: 'active', quota: {} }] : []),
         ],
       }));
       return;
@@ -2147,4 +2148,19 @@ test('real run treats an identity answer with a null account UUID as identity', 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(calls.length, 2);
   assert.equal(calls[1].oauthValue, recoveryToken('uuid-a'), 'a confirmed pre-v2 proxy still lowers to v1');
+});
+
+test('real run seeds a v2 marker when the current account is an API key without a UUID', async t => {
+  const { state, claudeCalls, run } = await v2RunFixture(t);
+  state.apiKeyCurrent = true;
+  await run({});
+  const seeded = (await jsonLines(claudeCalls))[0].oauthValue;
+  assertV2Marker(seeded, 'uuid-b');
+
+  // Against a v1-only proxy a v1 marker would pin an exhausted account, so
+  // nothing is seeded (unchanged behaviour).
+  state.supervisorHeader = false;
+  await writeFile(claudeCalls, '');
+  await run({});
+  assert.equal((await jsonLines(claudeCalls))[0].oauthValue, null);
 });
