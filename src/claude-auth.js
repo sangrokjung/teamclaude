@@ -37,6 +37,10 @@ export function parseClaudeRecoveryAccount(authorization) {
   return parseClaudeRecoveryMarker(authorization)?.accountUuid ?? null;
 }
 
+export function isClaudeRecoveryHandle(value) {
+  return typeof value === 'string' && RECOVERY_HANDLE_PATTERN.test(value);
+}
+
 export function newClaudeRecoveryHandle() {
   return randomBytes(16).toString('base64url');
 }

@@ -1887,16 +1887,28 @@ const sessionFlag = args.indexOf('--session-id');
 if (sessionFlag >= 0) {
   const dir = join(process.env.HOME, '.claude', 'projects', 'fake');
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, args[sessionFlag + 1] + '.jsonl'), JSON.stringify({
+  const timeout = process.env.FAKE_RECORD === 'timeout';
+  writeFileSync(join(dir, args[sessionFlag + 1] + '.jsonl'), JSON.stringify(timeout ? {
+    type: 'assistant',
+    cwd: process.cwd(),
+    isApiErrorMessage: true,
+    error: 'server_error',
+    apiErrorStatus: null,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'Request timed out' }] },
+  } : {
     type: 'assistant',
     cwd: process.cwd(),
     isApiErrorMessage: true,
     error: 'authentication_failed',
     message: 'Login expired · Please run /login',
   }) + '\\n');
-  process.on('SIGTERM', () => process.exit(0));
-  setTimeout(() => process.exit(9), 3000);
-  setInterval(() => {}, 1000);
+  if (timeout) {
+    setTimeout(() => process.exit(9), 20);
+  } else {
+    process.on('SIGTERM', () => process.exit(0));
+    setTimeout(() => process.exit(9), 3000);
+    setInterval(() => {}, 1000);
+  }
 } else {
   setTimeout(() => process.exit(0), 20);
 }
@@ -1906,6 +1918,7 @@ if (sessionFlag >= 0) {
   let mode = 'match';
   let supervisorHeader = true;
   const rotateAuth = [];
+  const rotateNext = [];
   const controlServer = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/teamclaude/status') {
       res.writeHead(200, {
@@ -1926,6 +1939,7 @@ if (sessionFlag >= 0) {
     }
     if (req.method === 'POST' && req.url === '/teamclaude/rotate') {
       rotateAuth.push(req.headers.authorization);
+      rotateNext.push(req.headers['x-teamclaude-next-recovery-handle']);
       const marker = parseClaudeRecoveryMarker(req.headers.authorization);
       if (mode === 'attribution-unknown') {
         res.writeHead(409, { 'content-type': 'application/json' });
@@ -1982,6 +1996,7 @@ if (sessionFlag >= 0) {
   const first = parseClaudeRecoveryMarker(`Bearer ${calls[0].oauthValue}`);
   const resumed = parseClaudeRecoveryMarker(`Bearer ${calls[1].oauthValue}`);
   assert.notEqual(resumed.handle, first.handle, 'the resumed child gets a fresh handle');
+  assert.equal(resumed.handle, rotateNext[0], 'the proxy was told the resumed child\'s handle');
   assert.equal(rotateAuth[0], `Bearer ${calls[0].oauthValue}`);
 
   // A worker advertising v2 behind an older supervisor (no header): the
@@ -2017,6 +2032,34 @@ if (sessionFlag >= 0) {
   assert.equal(nestedMarker.accountUuid, 'uuid-z');
   assert.notEqual(nestedMarker.handle, parentHandle);
   assert.notEqual(rotateAuth.at(-1), `Bearer ${parentToken}`, 'the parent handle is never rotated');
+
+  // The same nested run against a proxy without v2 support falls back to v1.
+  supervisorHeader = false;
+  await writeFile(claudeCalls, '');
+  await runCli(['run'], {
+    cwd: project,
+    env: { ...env, CLAUDE_CODE_OAUTH_TOKEN: parentToken },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  assert.equal((await jsonLines(claudeCalls))[0].oauthValue, recoveryToken('uuid-z'));
+  supervisorHeader = true;
+
+  // A resume without rotation (timeout) gives the new child its own handle.
+  await writeFile(claudeCalls, '');
+  const rotatesBeforeTimeout = rotateAuth.length;
+  const timedOut = await runCli(['run'], {
+    cwd: project,
+    env: { ...env, FAKE_RECORD: 'timeout' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const timeoutCalls = await jsonLines(claudeCalls);
+  assert.equal(timedOut.status, 0, timedOut.stderr);
+  assert.equal(timeoutCalls.length, 2);
+  assert.equal(rotateAuth.length, rotatesBeforeTimeout, 'a timeout does not rotate');
+  const beforeTimeout = parseClaudeRecoveryMarker(`Bearer ${timeoutCalls[0].oauthValue}`);
+  const afterTimeout = parseClaudeRecoveryMarker(`Bearer ${timeoutCalls[1].oauthValue}`);
+  assert.equal(afterTimeout.accountUuid, beforeTimeout.accountUuid);
+  assert.notEqual(afterTimeout.handle, beforeTimeout.handle);
 
   // A marker-looking token that does not parse never becomes an unmarked rotation.
   await writeFile(claudeCalls, '');

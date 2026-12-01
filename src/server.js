@@ -46,6 +46,7 @@ import {
 } from './codex-recovery.js';
 import {
   hasClaudeRecoveryMarker,
+  isClaudeRecoveryHandle,
   parseClaudeRecoveryMarker,
 } from './claude-auth.js';
 import { RecoveryLedger, rotateForHandle } from './recovery-ledger.js';
@@ -2005,7 +2006,17 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (recoveryHandle !== null) {
           // v2: rotate away from the one account whose failure ended this
           // child's last attempts; without that evidence nothing is rotated.
-          const rotation = rotateForHandle(recoveryLedger, accountManager, recoveryHandle);
+          const nextHandle = req.headers['x-teamclaude-next-recovery-handle'];
+          if (nextHandle !== undefined && !isClaudeRecoveryHandle(nextHandle)) {
+            rejectEarlyRequest(req, res, 400, { 'Content-Type': 'application/json' }, {
+              type: 'error',
+              error: { type: 'invalid_request_error', message: 'Malformed next recovery handle.' },
+            });
+            return;
+          }
+          const rotation = rotateForHandle(
+            recoveryLedger, accountManager, recoveryHandle, nextHandle ?? null,
+          );
           res.writeHead(rotation.status, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(rotation.body));
           return;
@@ -3133,6 +3144,18 @@ function logRoute(ctx, account, via, waitedMs) {
   console.log(`[TeamClaude] Route s=${s} g=${g} acct=#${account.index} via=${via ?? 'none'} held=${waitedMs}`);
 }
 
+// The account a v2 recovery rotation abandoned, for the resumed child's first
+// dispatch only (see RecoveryLedger.excludeOnFirstDispatch): it is excluded
+// like a failover-tried account, so the request waits for another account's
+// slot instead of returning to the one that just failed.
+function recoveryRotationExclusion(ctx, accountManager) {
+  if (!ctx.recoveryHandle || !ctx.recoveryLedger) return [];
+  const uuid = ctx.recoveryLedger.firstDispatchExclusion(ctx.recoveryHandle);
+  if (!uuid) return [];
+  const failed = accountManager.accounts.find(a => a.accountUuid === uuid);
+  return failed ? [failed] : [];
+}
+
 async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir) {
   const maxRetries = accountManager.accounts.length;
   // Fresh retry cycle = retryCount 0: the initial dispatch or ANY restart that
@@ -3220,7 +3243,9 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     if (ctx.abortSignal?.aborted || res.destroyed) return;
 
     // On a failover retry, skip accounts already tried for this request.
-    const excludeForSelect = requestExclusions(new Set([...ctx.tried429, ...ctx.tried5xx, ...ctx.auth401]));
+    const excludeForSelect = requestExclusions(new Set([
+      ...ctx.tried429, ...ctx.tried5xx, ...ctx.auth401, ...recoveryRotationExclusion(ctx, accountManager),
+    ]));
     if (ctx.held != null) {
       account = ctx.held;
     } else {
@@ -3692,6 +3717,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     const upstreamRes = await upstreamRequest;
     if (ctx.recoveryHandle) {
       ctx.recoveryLedger?.record(ctx.recoveryHandle, account.accountUuid, upstreamRes.status);
+      ctx.recoveryLedger?.dispatched(ctx.recoveryHandle);
     }
     // Reaching here means the request was actually SENT and a response came
     // back — the request never even reaching the backend is exactly what

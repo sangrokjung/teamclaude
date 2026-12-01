@@ -1066,7 +1066,7 @@ export async function runClaudeWithRecovery({
     nextArgs = ['--session-id', sessionId, ...nextArgs];
   } else if (selector.kind === 'ambiguous') {
     if (selector.resolverSafe !== true || typeof resolveSessionId !== 'function') {
-      return childExit(spawnClaude(claudeArgs, withFreshRecoveryHandle(childEnv)));
+      return childExit(spawnClaude(claudeArgs, childEnv));
     }
   }
 
@@ -1096,6 +1096,10 @@ export async function runClaudeWithRecovery({
   let loginRecoveryUsed = false;
   let suppressNextContinuationPrompt = false;
   let nextEnv = childEnv;
+  // A handle belongs to one child: a resume that did not get a new marker
+  // (timeout, connection loss, fleet wait) gets a fresh handle, while a
+  // rotation's new marker (whose handle the proxy already knows) is kept.
+  let lastSpawnedToken = null;
   let fleetRecoveryClaim = null;
   let fleetRecoveryClaimSessionId = null;
   let fleetRecoveryReleasePromise = null;
@@ -1311,7 +1315,10 @@ export async function runClaudeWithRecovery({
     try {
       // Every child gets its own handle, so a resume never reuses the handle
       // whose failures the previous child left in the proxy's ledger.
-      nextEnv = withFreshRecoveryHandle(nextEnv);
+      if (lastSpawnedToken !== null && nextEnv?.CLAUDE_CODE_OAUTH_TOKEN === lastSpawnedToken) {
+        nextEnv = withFreshRecoveryHandle(nextEnv);
+      }
+      lastSpawnedToken = nextEnv?.CLAUDE_CODE_OAUTH_TOKEN ?? null;
       child = spawnClaude(launchArgs, nextEnv);
       exitPromise = childExit(child);
     } catch (error) {

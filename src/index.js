@@ -97,7 +97,6 @@ import {
   newClaudeRecoveryHandle,
   parseClaudeRecoveryAccount,
   parseClaudeRecoveryMarker,
-  withFreshRecoveryHandle,
 } from './claude-auth.js';
 import { refreshClaudeModelOptions } from './claude-model-options.js';
 import {
@@ -2891,40 +2890,55 @@ async function refreshLaunchModelOptions(childEnv) {
   }
 }
 
+// Does the proxy on `port` accept v2 markers? Its supervisor AND worker must
+// both say so: either one older would reject a v2 marker with 403.
+async function fetchRecoveryStatus(config, port) {
+  const response = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, {
+    headers: {
+      'x-api-key': config.proxy.apiKey,
+      'x-teamcodex-status-identity': '1',
+    },
+    signal: AbortSignal.timeout(1500),
+  });
+  if (!response.ok) return null;
+  const supervisorHandles = response.headers.get('x-teamclaude-recovery-handles') === '1';
+  const status = await response.json();
+  return { status, handles: supervisorHandles && status?.recoveryHandles === 1 };
+}
+
 async function seedClaudeRecoveryAccount(config, childEnv) {
-  // Preserve any inherited credential; it may be a real external OAuth token.
-  // An inherited own v2 marker (a nested run) keeps its account but gets this
-  // launch's own handle, so the parent's failures are never ours.
-  if (Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN')) {
-    childEnv.CLAUDE_CODE_OAUTH_TOKEN = withFreshRecoveryHandle(childEnv).CLAUDE_CODE_OAUTH_TOKEN;
-    return;
-  }
+  const inherited = Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN')
+    ? parseClaudeRecoveryMarker(`Bearer ${childEnv.CLAUDE_CODE_OAUTH_TOKEN}`)
+    : null;
+  // Preserve any other inherited credential: it may be a real external OAuth
+  // token (or a v1 marker a parent chose on purpose).
+  if (Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN') && inherited?.handle == null) return;
 
   const port = Number(config.proxy?.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return;
 
+  let probe = null;
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, {
-      headers: {
-        'x-api-key': config.proxy.apiKey,
-        'x-teamcodex-status-identity': '1',
-      },
-      signal: AbortSignal.timeout(1500),
-    });
-    if (!response.ok) return;
-    const supervisorHandles = response.headers.get('x-teamclaude-recovery-handles') === '1';
-    const status = await response.json();
-    if (typeof status?.currentAccountUuid !== 'string'
-        || status.currentAccountUuid.length === 0) return;
-    // A proxy whose supervisor AND worker understand v2 markers gets a
-    // per-launch handle instead of a pin; either one older would reject it,
-    // so anything less keeps the v1 marker.
+    probe = await fetchRecoveryStatus(config, port);
+  } catch {}
+  if (inherited) {
+    // A nested run inherited its parent's v2 marker: keep the account, never
+    // the parent's handle, and re-check v2 against THIS run's proxy.
     childEnv.CLAUDE_CODE_OAUTH_TOKEN = buildClaudeRecoveryEnv(
       childEnv,
-      status.currentAccountUuid,
-      supervisorHandles && status.recoveryHandles === 1 ? newClaudeRecoveryHandle() : null,
+      inherited.accountUuid,
+      probe?.handles ? newClaudeRecoveryHandle() : null,
     ).CLAUDE_CODE_OAUTH_TOKEN;
-  } catch {}
+    return;
+  }
+  const uuid = probe?.status?.currentAccountUuid;
+  if (typeof uuid !== 'string' || uuid.length === 0) return;
+  // v2 gets a per-launch handle instead of a pin; otherwise keep v1.
+  childEnv.CLAUDE_CODE_OAUTH_TOKEN = buildClaudeRecoveryEnv(
+    childEnv,
+    uuid,
+    probe.handles ? newClaudeRecoveryHandle() : null,
+  ).CLAUDE_CODE_OAUTH_TOKEN;
 }
 
 async function recoverExpiredClaudeLogin(config, childEnv) {
@@ -2940,9 +2954,13 @@ async function recoverExpiredClaudeLogin(config, childEnv) {
   }
   const failedAccountUuid = marker?.accountUuid ?? null;
   const handle = marker?.handle ?? null;
+  // v2: the resumed child's handle is chosen now, so the proxy can keep the
+  // failed account away from that child's first request.
+  const nextHandle = handle === null ? null : newClaudeRecoveryHandle();
   const headers = {};
   if (config.proxy.apiKey) headers['x-api-key'] = config.proxy.apiKey;
   if (failedAccountUuid) headers.authorization = `Bearer ${recoveryToken}`;
+  if (nextHandle !== null) headers['x-teamclaude-next-recovery-handle'] = nextHandle;
   const response = await fetch(
     `http://127.0.0.1:${config.proxy.port}/teamclaude/rotate`,
     {
@@ -2986,7 +3004,7 @@ async function recoverExpiredClaudeLogin(config, childEnv) {
     childEnv: buildClaudeRecoveryEnv(
       childEnv,
       result.currentAccountUuid,
-      handle === null ? null : newClaudeRecoveryHandle(),
+      nextHandle,
     ),
   };
 }
