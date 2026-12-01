@@ -1940,7 +1940,10 @@ function v2ControlServer(state, rotateAuth) {
       });
       res.end(JSON.stringify({
         switchThreshold: 0.98,
-        ...(identity ? { currentAccount: 'account-a', currentAccountUuid: 'uuid-a' } : {}),
+        ...(identity ? {
+          currentAccount: 'account-a',
+          currentAccountUuid: state.nullUuid ? null : 'uuid-a',
+        } : {}),
         // Like the real worker: the capability rides only on an identity answer.
         ...(state.rolledBack || !identity ? {} : { recoveryHandles: 1 }),
         accounts: [
@@ -2095,7 +2098,8 @@ test('real run gives a child resumed without rotation its own handle', async t =
 });
 
 // Each connection loss flips the proxy to the next build in `builds`
-// ('v2' | 'v1' | 'stale-key': a v2 proxy that answers without identity).
+// ('v2' | 'v1' | 'stale-key': a v2 proxy that answers without identity |
+// 'v1-null-uuid': a pre-v2 proxy whose current account has no UUID).
 async function runThroughBuilds(t, builds) {
   const fixture = await v2RunFixture(t);
   let seen = 0;
@@ -2103,8 +2107,9 @@ async function runThroughBuilds(t, builds) {
     const calls = (await jsonLines(fixture.claudeCalls).catch(() => [])).length;
     if (calls > seen && calls <= builds.length) {
       const build = builds[calls - 1];
-      fixture.state.rolledBack = build === 'v1';
+      fixture.state.rolledBack = build === 'v1' || build === 'v1-null-uuid';
       fixture.state.staleKey = build === 'stale-key';
+      fixture.state.nullUuid = build === 'v1-null-uuid';
     }
     seen = calls;
   }, 5);
@@ -2135,4 +2140,11 @@ test('real run keeps v2 when the recovered proxy answers without identity', asyn
   assert.equal(result.status, 0, result.stderr);
   assert.equal(calls.length, 2);
   assertV2Marker(calls[1].oauthValue, 'uuid-a');
+});
+
+test('real run treats an identity answer with a null account UUID as identity', async t => {
+  const { result, calls } = await runThroughBuilds(t, ['v1-null-uuid']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].oauthValue, recoveryToken('uuid-a'), 'a confirmed pre-v2 proxy still lowers to v1');
 });

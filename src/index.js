@@ -3315,7 +3315,9 @@ async function runCommand(clientArgsOverride = null) {
             ? { ...runtimeConfig, proxy: { ...runtimeConfig.proxy, apiKey: fresh.proxy.apiKey } }
             : runtimeConfig;
           const probe = await fetchRecoveryStatus(probeConfig, recovered.port);
-          if (probe && typeof probe.status?.currentAccountUuid === 'string') {
+          // Identity answers always carry the field (its value may be null
+          // when the current account is an API key without a UUID).
+          if (probe && probe.status && Object.hasOwn(probe.status, 'currentAccountUuid')) {
             recoveryMarkerSupport = probe.handles ? 'v2' : 'v1';
           }
         } catch {}
