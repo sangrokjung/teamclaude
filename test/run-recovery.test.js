@@ -19,7 +19,7 @@ import {
   CLAUDE_SAFETY_DENIAL_RECOVERY_PROMPT,
 } from '../src/claude-recovery.js';
 import { AccountManager } from '../src/account-manager.js';
-import { parseClaudeRecoveryAccount } from '../src/claude-auth.js';
+import { parseClaudeRecoveryAccount, parseClaudeRecoveryMarker } from '../src/claude-auth.js';
 import { createProxyServer } from '../src/server.js';
 
 const entry = process.env.TEAMCLAUDE_TEST_ENTRY
@@ -82,6 +82,24 @@ async function jsonLines(path) {
 
 function recoveryToken(accountUuid) {
   return `teamclaude-local-recovery:${Buffer.from(accountUuid).toString('base64url')}`;
+}
+
+// These tests run the worker (createProxyServer) without its supervisor; the
+// supervisor is what adds this header on /teamclaude/status.
+function asSupervisor(server) {
+  server.prependListener('request', (req, res) => {
+    if (req.url === '/teamclaude/status') res.setHeader('x-teamclaude-recovery-handles', '1');
+  });
+  return server;
+}
+
+// A proxy advertising `recoveryHandles` gets a v2 marker: the account plus a
+// random per-launch handle (docs/specs/2026-12-01-recovery-handle-attribution.md).
+function assertV2Marker(token, accountUuid) {
+  const marker = parseClaudeRecoveryMarker(`Bearer ${token}`);
+  assert.ok(marker, `not a recovery marker: ${token}`);
+  assert.equal(marker.accountUuid, accountUuid);
+  assert.match(marker.handle ?? '', /^[A-Za-z0-9_-]{22}$/);
 }
 
 test('real run keeps timeout UI-only and sends only bounded safety recovery prompts', async t => {
@@ -500,12 +518,12 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
     },
   ], 0.98, 0);
   manager.currentIndex = 1;
-  const controlServer = createProxyServer(manager, {
+  const controlServer = asSupervisor(createProxyServer(manager, {
     provider: 'anthropic',
     proxy: { apiKey: 'fixture-proxy-key' },
     activeWarmup: false,
     upstream: 'http://127.0.0.1:1',
-  });
+  }));
   const port = await listen(controlServer);
   t.after(() => {
     controlServer.closeAllConnections();
@@ -537,7 +555,7 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
   const cases = [
     {
       name: 'unmarked child',
-      expectedToken: recoveryToken('uuid-b'),
+      expectedV2Account: 'uuid-b',
     },
     {
       name: 'external OAuth token',
@@ -553,7 +571,7 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
       // The /model refresh runs on this path; with no usable pool token on
       // disk it must warn and still launch, leaving the cache untouched.
       name: 'unmarked child with a stale /model cache and no usable pool token',
-      expectedToken: recoveryToken('uuid-b'),
+      expectedV2Account: 'uuid-b',
       claudeConfig: {
         additionalModelOptionsCache: [{ value: 'claude-fable-5-1[1m]', label: 'Fable' }],
         additionalModelOptionsAnsweredAt: 1,
@@ -562,7 +580,7 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
     },
     {
       name: 'unmarked child with a fresh /model cache',
-      expectedToken: recoveryToken('uuid-b'),
+      expectedV2Account: 'uuid-b',
       claudeConfig: { additionalModelOptionsCache: [], additionalModelOptionsAnsweredAt: Date.now() },
       notStderr: /\/model list/,
     },
@@ -598,7 +616,11 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
 
       assert.equal(result.status, 0, `${scenario.name}: ${result.stderr}`);
       assert.equal(calls.length, 1);
-      assert.equal(calls[0].oauthValue, scenario.expectedToken);
+      if (scenario.expectedV2Account) {
+        assertV2Marker(calls[0].oauthValue, scenario.expectedV2Account);
+      } else {
+        assert.equal(calls[0].oauthValue, scenario.expectedToken);
+      }
       if (scenario.stderr) assert.match(result.stderr, scenario.stderr);
       if (scenario.notStderr) assert.doesNotMatch(result.stderr, scenario.notStderr);
       if (claudeConfigText) assert.equal(await readFile(claudeConfigPath, 'utf8'), claudeConfigText);
@@ -607,10 +629,12 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
   assert.equal(manager.currentIndex, 1);
 });
 
-test('real run fails closed when its seeded recovery account cannot serve the request', async t => {
+test('a v1 recovery marker fails closed while a seeded v2 marker is served by the free account', async t => {
   const scenarios = [
-    { name: 'quota-blocked A to healthy B', quotaBlocked: true },
-    { name: 'capped A to free B', quotaBlocked: false },
+    { name: 'v1: quota-blocked A to healthy B', quotaBlocked: true, v1: true },
+    { name: 'v1: capped A to free B', quotaBlocked: false, v1: true },
+    { name: 'v2: quota-blocked A to healthy B', quotaBlocked: true, v1: false },
+    { name: 'v2: capped A to free B', quotaBlocked: false, v1: false },
   ];
 
   for (const scenario of scenarios) {
@@ -693,14 +717,14 @@ process.exit(response.status === 200 ? 0 : 9);
         if (held) manager.releaseAccount(held);
       });
 
-      const proxy = createProxyServer(manager, {
+      const proxy = asSupervisor(createProxyServer(manager, {
         provider: 'anthropic',
         proxy: { apiKey: 'fixture-proxy-key' },
         upstream: `http://127.0.0.1:${upstreamPort}`,
         activeWarmup: false,
         continuityMode: false,
         overflowQueueTimeoutMs: 50,
-      });
+      }));
       const port = await listen(proxy);
       st.after(() => {
         proxy.closeAllConnections();
@@ -723,7 +747,10 @@ process.exit(response.status === 200 ? 0 : 9);
         TEAMCLAUDE_CONFIG: configPath,
         FAKE_CLAUDE_CALLS: claudeCalls,
       };
-      delete env.CLAUDE_CODE_OAUTH_TOKEN;
+      // An inherited marker is preserved as-is, which is how a launcher built
+      // before v2 (or a nested child) still reaches the proxy with v1.
+      if (scenario.v1) env.CLAUDE_CODE_OAUTH_TOKEN = recoveryToken('uuid-a');
+      else delete env.CLAUDE_CODE_OAUTH_TOKEN;
 
       const result = await runCli(['run'], {
         cwd: project,
@@ -736,11 +763,18 @@ process.exit(response.status === 200 ? 0 : 9);
         held = null;
       }
 
-      assert.equal(result.status, 9, result.stderr);
       assert.equal(calls.length, 1);
-      assert.equal(calls[0].oauthValue, recoveryToken('uuid-a'));
-      assert.equal(calls[0].responseStatus, 429);
-      assert.deepEqual(upstreamAuth, []);
+      if (scenario.v1) {
+        assert.equal(result.status, 9, result.stderr);
+        assert.equal(calls[0].oauthValue, recoveryToken('uuid-a'));
+        assert.equal(calls[0].responseStatus, 429);
+        assert.deepEqual(upstreamAuth, []);
+      } else {
+        assert.equal(result.status, 0, result.stderr);
+        assertV2Marker(calls[0].oauthValue, 'uuid-a');
+        assert.equal(calls[0].responseStatus, 200);
+        assert.deepEqual(upstreamAuth, ['Bearer fixture-b']);
+      }
     });
   }
 });
@@ -810,12 +844,12 @@ if (resume >= 0 && args.at(-1) !== 'continue') {
     },
   ], 0.98, 0);
   manager.currentIndex = 1;
-  const controlServer = createProxyServer(manager, {
+  const controlServer = asSupervisor(createProxyServer(manager, {
     provider: 'anthropic',
     proxy: { apiKey: 'fixture-proxy-key' },
     activeWarmup: false,
     upstream: 'http://127.0.0.1:1',
-  });
+  }));
   const port = await listen(controlServer);
   t.after(() => {
     controlServer.closeAllConnections();
@@ -1829,4 +1863,288 @@ appendFileSync(process.env.FAKE_CODEX_CALLS, JSON.stringify({
   } finally {
     statusServer.close();
   }
+});
+
+// Fake Claude for the v2 launcher tests: a new session writes a Login expired
+// (or, with FAKE_RECORD=timeout, a timeout) record; a resume exits 0.
+const V2_FAKE_CLAUDE = `#!/usr/bin/env node
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
+  args,
+  oauthValue: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null,
+}) + '\\n');
+const sessionFlag = args.indexOf('--session-id');
+if (sessionFlag >= 0) {
+  const dir = join(process.env.HOME, '.claude', 'projects', 'fake');
+  mkdirSync(dir, { recursive: true });
+  const timeout = process.env.FAKE_RECORD === 'timeout';
+  const lost = process.env.FAKE_RECORD === 'connection';
+  writeFileSync(join(dir, args[sessionFlag + 1] + '.jsonl'), JSON.stringify(lost ? {
+    type: 'assistant',
+    cwd: process.cwd(),
+    isApiErrorMessage: true,
+    error: 'server_error',
+    message: 'Unable to connect to API (ConnectionRefused)',
+  } : timeout ? {
+    type: 'assistant',
+    cwd: process.cwd(),
+    isApiErrorMessage: true,
+    error: 'server_error',
+    apiErrorStatus: null,
+    message: { role: 'assistant', content: [{ type: 'text', text: 'Request timed out' }] },
+  } : {
+    type: 'assistant',
+    cwd: process.cwd(),
+    isApiErrorMessage: true,
+    error: 'authentication_failed',
+    message: 'Login expired · Please run /login',
+  }) + '\\n');
+  if (timeout) {
+    setTimeout(() => process.exit(9), 20);
+  } else {
+    process.on('SIGTERM', () => process.exit(0));
+    setTimeout(() => process.exit(9), 3000);
+    setInterval(() => {}, 1000);
+  }
+} else if (process.env.FAKE_RECORD === 'connection' && args[0] === '--resume'
+    && readFileSync(process.env.FAKE_CLAUDE_CALLS, 'utf8').trim().split('\\n').length
+      <= Number(process.env.FAKE_LOSE_TIMES || 1)) {
+  // Lose the connection again on this resume (FAKE_LOSE_TIMES total losses).
+  const dir = join(process.env.HOME, '.claude', 'projects', 'fake');
+  appendFileSync(join(dir, args[1] + '.jsonl'), JSON.stringify({
+    type: 'assistant',
+    cwd: process.cwd(),
+    isApiErrorMessage: true,
+    error: 'server_error',
+    message: 'Unable to connect to API (ConnectionRefused)',
+  }) + '\\n');
+  process.on('SIGTERM', () => process.exit(0));
+  setInterval(() => {}, 1000);
+} else {
+  setTimeout(() => process.exit(0), 20);
+}
+`;
+
+// Fake TeamClaude control surface for the v2 launcher tests. `state.mode`
+// picks the /rotate answer, `state.supervisorHeader` the v2 capability.
+function v2ControlServer(state, rotateAuth) {
+  return http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/teamclaude/status') {
+      const advertise = state.supervisorHeader && !state.rolledBack;
+      const identity = req.headers['x-api-key'] === 'fixture-proxy-key' && !state.staleKey;
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        ...(advertise ? { 'x-teamclaude-recovery-handles': '1' } : {}),
+      });
+      res.end(JSON.stringify({
+        switchThreshold: 0.98,
+        ...(identity ? {
+          currentAccount: 'account-a',
+          currentAccountUuid: state.nullUuid ? null : 'uuid-a',
+        } : {}),
+        // Like the real worker: the capability rides only on an identity answer.
+        ...(state.rolledBack || !identity ? {} : { recoveryHandles: 1 }),
+        accounts: [
+          { name: 'account-a', enabled: true, status: 'active', quota: {} },
+          { name: 'account-b', enabled: true, status: 'active', quota: {} },
+        ],
+      }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/teamclaude/rotate') {
+      rotateAuth.push(req.headers.authorization);
+      const marker = parseClaudeRecoveryMarker(req.headers.authorization);
+      if (state.mode === 'attribution-unknown') {
+        res.writeHead(409, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'attribution_unknown' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        rotated: true,
+        // The proxy attributes the failure to the account that served the
+        // failing request, which need not be the marker's account.
+        previousAccount: 'account-c',
+        previousAccountUuid: 'uuid-c',
+        currentAccount: 'account-b',
+        currentAccountUuid: 'uuid-b',
+        handle: state.mode === 'match' ? marker?.handle : 'A'.repeat(22),
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+}
+
+const V2_RUN_CONFIG = port => ({
+  proxy: { port, apiKey: 'fixture-proxy-key' },
+  autoResumeClaude: true,
+  claudeAutoResumeMaxRetries: 3,
+  claudeAutoResumeBackoffMs: 0,
+  codexFallbackOnExhaustion: false,
+  accounts: [],
+});
+
+// One fake supervisor + fake Claude for the v2 launcher tests. `state.mode`
+// picks the /rotate answer, `state.supervisorHeader` the v2 capability.
+async function v2RunFixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'teamclaude-run-v2-rotation-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin');
+  const project = join(root, 'project');
+  const configPath = join(root, 'config.json');
+  const claudeCalls = join(root, 'claude-calls.jsonl');
+  await mkdir(bin);
+  await mkdir(project);
+
+  await writeFile(join(bin, 'claude'), V2_FAKE_CLAUDE, { mode: 0o755 });
+
+  const state = { mode: 'match', supervisorHeader: true };
+  const rotateAuth = [];
+  const controlServer = v2ControlServer(state, rotateAuth);
+  const port = await listen(controlServer);
+  t.after(() => {
+    controlServer.closeAllConnections();
+    return new Promise(resolve => controlServer.close(resolve));
+  });
+
+  await writeFile(configPath, JSON.stringify(V2_RUN_CONFIG(port)));
+  const env = {
+    ...process.env,
+    HOME: root,
+    PATH: `${bin}:${process.env.PATH}`,
+    TEAMCLAUDE_PROVIDER: 'anthropic',
+    TEAMCLAUDE_CONFIG: configPath,
+    FAKE_CLAUDE_CALLS: claudeCalls,
+  };
+  delete env.CLAUDE_CODE_OAUTH_TOKEN;
+  delete env.CLAUDE_CONFIG_DIR;
+
+  const run = extraEnv => runCli(['run'], {
+    cwd: project,
+    env: { ...env, ...extraEnv },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return { state, rotateAuth, claudeCalls, run };
+}
+
+test('real run v2 rotation trusts the proxy attribution only for its own handle', async t => {
+  const { state, rotateAuth, claudeCalls, run } = await v2RunFixture(t);
+
+  const matched = await run({});
+  const calls = await jsonLines(claudeCalls);
+  assert.equal(matched.status, 0, matched.stderr);
+  assert.equal(calls.length, 2);
+  assertV2Marker(calls[0].oauthValue, 'uuid-a');
+  assertV2Marker(calls[1].oauthValue, 'uuid-b');
+  const first = parseClaudeRecoveryMarker(`Bearer ${calls[0].oauthValue}`);
+  const resumed = parseClaudeRecoveryMarker(`Bearer ${calls[1].oauthValue}`);
+  assert.notEqual(resumed.handle, first.handle, 'the resumed child gets a fresh handle');
+  assert.equal(rotateAuth[0], `Bearer ${calls[0].oauthValue}`);
+
+  for (const failing of ['mismatch', 'attribution-unknown']) {
+    state.mode = failing;
+    await writeFile(claudeCalls, '');
+    const result = await run({});
+    assert.equal(result.status, 9, `${failing}: ${result.stderr}`);
+    assert.equal((await jsonLines(claudeCalls)).length, 1, `${failing}: no resume`);
+  }
+
+  // A marker-looking token that does not parse never becomes an unmarked rotation.
+  state.mode = 'match';
+  await writeFile(claudeCalls, '');
+  const rotatesBefore = rotateAuth.length;
+  const malformed = await run({ CLAUDE_CODE_OAUTH_TOKEN: `${recoveryToken('uuid-a')}.bad` });
+  assert.equal(malformed.status, 9, malformed.stderr);
+  assert.equal((await jsonLines(claudeCalls)).length, 1);
+  assert.equal(rotateAuth.length, rotatesBefore, 'no /rotate call for a malformed marker');
+});
+
+test('real run seeds v2 only when supervisor and worker both support it', async t => {
+  const { state, claudeCalls, run } = await v2RunFixture(t);
+  state.supervisorHeader = false;
+  await run({});
+  assert.equal((await jsonLines(claudeCalls))[0].oauthValue, recoveryToken('uuid-a'));
+
+  // A nested run inherits its parent's v2 marker: same account, own handle,
+  // and v1 when this run's proxy does not support v2.
+  const parentHandle = 'P'.repeat(22);
+  const parentToken = `${recoveryToken('uuid-z')}.${parentHandle}`;
+  await writeFile(claudeCalls, '');
+  await run({ CLAUDE_CODE_OAUTH_TOKEN: parentToken });
+  assert.equal((await jsonLines(claudeCalls))[0].oauthValue, recoveryToken('uuid-z'));
+  state.supervisorHeader = true;
+  await writeFile(claudeCalls, '');
+  await run({ CLAUDE_CODE_OAUTH_TOKEN: parentToken });
+  const nested = parseClaudeRecoveryMarker(`Bearer ${(await jsonLines(claudeCalls))[0].oauthValue}`);
+  assert.equal(nested.accountUuid, 'uuid-z');
+  assert.notEqual(nested.handle, parentHandle);
+});
+
+test('real run gives a child resumed without rotation its own handle', async t => {
+  const { rotateAuth, claudeCalls, run } = await v2RunFixture(t);
+  const timedOut = await run({ FAKE_RECORD: 'timeout' });
+  const calls = await jsonLines(claudeCalls);
+  assert.equal(timedOut.status, 0, timedOut.stderr);
+  assert.equal(calls.length, 2);
+  assert.equal(rotateAuth.length, 0, 'a timeout does not rotate');
+  const before = parseClaudeRecoveryMarker(`Bearer ${calls[0].oauthValue}`);
+  const after = parseClaudeRecoveryMarker(`Bearer ${calls[1].oauthValue}`);
+  assert.equal(after.accountUuid, before.accountUuid);
+  assert.notEqual(after.handle, before.handle);
+});
+
+// Each connection loss flips the proxy to the next build in `builds`
+// ('v2' | 'v1' | 'stale-key': a v2 proxy that answers without identity |
+// 'v1-null-uuid': a pre-v2 proxy whose current account has no UUID).
+async function runThroughBuilds(t, builds) {
+  const fixture = await v2RunFixture(t);
+  let seen = 0;
+  const watcher = setInterval(async () => {
+    const calls = (await jsonLines(fixture.claudeCalls).catch(() => [])).length;
+    if (calls > seen && calls <= builds.length) {
+      const build = builds[calls - 1];
+      fixture.state.rolledBack = build === 'v1' || build === 'v1-null-uuid';
+      fixture.state.staleKey = build === 'stale-key';
+      fixture.state.nullUuid = build === 'v1-null-uuid';
+    }
+    seen = calls;
+  }, 5);
+  t.after(() => clearInterval(watcher));
+  const result = await fixture.run({ FAKE_RECORD: 'connection', FAKE_LOSE_TIMES: String(builds.length) });
+  return { ...fixture, result, calls: await jsonLines(fixture.claudeCalls) };
+}
+
+test('real run after a connection recovery to a confirmed pre-v2 proxy gives the new child v1', async t => {
+  const { result, calls, rotateAuth } = await runThroughBuilds(t, ['v1']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(calls.length, 2);
+  assertV2Marker(calls[0].oauthValue, 'uuid-a');
+  assert.equal(calls[1].oauthValue, recoveryToken('uuid-a'));
+  assert.equal(rotateAuth.length, 0);
+});
+
+test('real run restores v2 once a later recovery confirms v2 again', async t => {
+  const { result, calls } = await runThroughBuilds(t, ['v1', 'v2']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].oauthValue, recoveryToken('uuid-a'));
+  assertV2Marker(calls[2].oauthValue, 'uuid-a');
+});
+
+test('real run keeps v2 when the recovered proxy answers without identity', async t => {
+  const { result, calls } = await runThroughBuilds(t, ['stale-key']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(calls.length, 2);
+  assertV2Marker(calls[1].oauthValue, 'uuid-a');
+});
+
+test('real run treats an identity answer with a null account UUID as identity', async t => {
+  const { result, calls } = await runThroughBuilds(t, ['v1-null-uuid']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].oauthValue, recoveryToken('uuid-a'), 'a confirmed pre-v2 proxy still lowers to v1');
 });

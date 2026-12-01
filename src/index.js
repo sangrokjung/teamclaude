@@ -94,7 +94,9 @@ import {
 import {
   buildClaudeRecoveryEnv,
   hasClaudeRecoveryMarker,
+  newClaudeRecoveryHandle,
   parseClaudeRecoveryAccount,
+  parseClaudeRecoveryMarker,
 } from './claude-auth.js';
 import { refreshClaudeModelOptions } from './claude-model-options.js';
 import {
@@ -605,6 +607,10 @@ async function superviseServerCommand() {
       res.setHeader('x-teamcodex-active-requests', String(activePublicRequests));
       res.setHeader('x-teamcodex-source-hash', RUNTIME_SOURCE_HASH);
       res.setHeader('x-teamcodex-deployment-draining', deploymentDraining ? '1' : '0');
+      // The supervisor validates recovery markers too, so a v2 marker is safe
+      // only when THIS supervisor parses it — not merely its worker (a worker
+      // replaced under an older supervisor advertises v2 in the JSON body).
+      res.setHeader('x-teamclaude-recovery-handles', '1');
     }
     const contentLength = req.headers['content-length'];
     const bypassAdmission = req.method === 'GET'
@@ -2884,37 +2890,70 @@ async function refreshLaunchModelOptions(childEnv) {
   }
 }
 
+// Does the proxy on `port` accept v2 markers? Its supervisor AND worker must
+// both say so: either one older would reject a v2 marker with 403.
+async function fetchRecoveryStatus(config, port) {
+  const response = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, {
+    headers: {
+      'x-api-key': config.proxy.apiKey,
+      'x-teamcodex-status-identity': '1',
+    },
+    signal: AbortSignal.timeout(1500),
+  });
+  if (!response.ok) return null;
+  const supervisorHandles = response.headers.get('x-teamclaude-recovery-handles') === '1';
+  const status = await response.json();
+  return { status, handles: supervisorHandles && status?.recoveryHandles === 1 };
+}
+
 async function seedClaudeRecoveryAccount(config, childEnv) {
-  // Preserve any inherited credential; it may be a real external OAuth token.
-  if (Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN')) return;
+  const inherited = Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN')
+    ? parseClaudeRecoveryMarker(`Bearer ${childEnv.CLAUDE_CODE_OAUTH_TOKEN}`)
+    : null;
+  // Preserve any other inherited credential: it may be a real external OAuth
+  // token (or a v1 marker a parent chose on purpose).
+  if (Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN') && inherited?.handle == null) return;
 
   const port = Number(config.proxy?.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return;
 
+  let probe = null;
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, {
-      headers: {
-        'x-api-key': config.proxy.apiKey,
-        'x-teamcodex-status-identity': '1',
-      },
-      signal: AbortSignal.timeout(1500),
-    });
-    if (!response.ok) return;
-    const status = await response.json();
-    if (typeof status?.currentAccountUuid !== 'string'
-        || status.currentAccountUuid.length === 0) return;
+    probe = await fetchRecoveryStatus(config, port);
+  } catch {}
+  if (inherited) {
+    // A nested run inherited its parent's v2 marker: keep the account, never
+    // the parent's handle, and re-check v2 against THIS run's proxy.
     childEnv.CLAUDE_CODE_OAUTH_TOKEN = buildClaudeRecoveryEnv(
       childEnv,
-      status.currentAccountUuid,
+      inherited.accountUuid,
+      probe?.handles ? newClaudeRecoveryHandle() : null,
     ).CLAUDE_CODE_OAUTH_TOKEN;
-  } catch {}
+    return;
+  }
+  const uuid = probe?.status?.currentAccountUuid;
+  if (typeof uuid !== 'string' || uuid.length === 0) return;
+  // v2 gets a per-launch handle instead of a pin; otherwise keep v1.
+  childEnv.CLAUDE_CODE_OAUTH_TOKEN = buildClaudeRecoveryEnv(
+    childEnv,
+    uuid,
+    probe.handles ? newClaudeRecoveryHandle() : null,
+  ).CLAUDE_CODE_OAUTH_TOKEN;
 }
 
 async function recoverExpiredClaudeLogin(config, childEnv) {
   const recoveryToken = childEnv?.CLAUDE_CODE_OAUTH_TOKEN;
-  const failedAccountUuid = parseClaudeRecoveryAccount(
+  const marker = parseClaudeRecoveryMarker(
     typeof recoveryToken === 'string' ? `Bearer ${recoveryToken}` : null,
   );
+  // A token that looks like our marker but does not parse must not turn into
+  // an unmarked rotation (which would move the global account blindly).
+  if (marker === null && typeof recoveryToken === 'string'
+      && hasClaudeRecoveryMarker(`Bearer ${recoveryToken}`)) {
+    return { rotated: false, reason: 'rotation-unavailable' };
+  }
+  const failedAccountUuid = marker?.accountUuid ?? null;
+  const handle = marker?.handle ?? null;
   const headers = {};
   if (config.proxy.apiKey) headers['x-api-key'] = config.proxy.apiKey;
   if (failedAccountUuid) headers.authorization = `Bearer ${recoveryToken}`;
@@ -2931,6 +2970,11 @@ async function recoverExpiredClaudeLogin(config, childEnv) {
       && result?.error?.type === 'no_alternative_account') {
     return { rotated: false, reason: 'no-alternative-account' };
   }
+  // v2: the proxy could not tie the failure to an account — never guess.
+  if (response.status === 409
+      && result?.error?.type === 'attribution_unknown') {
+    return { rotated: false, reason: 'rotation-unavailable' };
+  }
   if (!response.ok) return { rotated: false, reason: 'rotation-unavailable' };
   if (result?.rotated !== true
       || typeof result.previousAccount !== 'string'
@@ -2939,16 +2983,25 @@ async function recoverExpiredClaudeLogin(config, childEnv) {
       || typeof result.currentAccountUuid !== 'string'
       || result.previousAccount === result.currentAccount
       || result.previousAccountUuid === result.currentAccountUuid
-      || (failedAccountUuid && result.previousAccountUuid !== failedAccountUuid)) {
+      || (handle === null && failedAccountUuid
+        && result.previousAccountUuid !== failedAccountUuid)
+      || (handle !== null && result.handle !== handle)) {
     return { rotated: false, reason: 'rotation-unavailable' };
   }
+  // v2: the proxy attributed the failure (previousAccountUuid may differ from
+  // the marker's account); the resumed child gets a fresh handle.
   return {
     rotated: true,
     previousAccount: result.previousAccount,
     previousAccountUuid: result.previousAccountUuid,
     currentAccount: result.currentAccount,
     currentAccountUuid: result.currentAccountUuid,
-    childEnv: buildClaudeRecoveryEnv(childEnv, result.currentAccountUuid),
+    ...(handle === null ? {} : { handle }),
+    childEnv: buildClaudeRecoveryEnv(
+      childEnv,
+      result.currentAccountUuid,
+      handle === null ? null : newClaudeRecoveryHandle(),
+    ),
   };
 }
 
@@ -3248,11 +3301,32 @@ async function runCommand(clientArgsOverride = null) {
       waitForConnectionRecovery: async ({ childEnv: recoveryEnv }) => {
         const recovered = await waitForClaudeProxyRecovery(runtimeConfig);
         runtimeConfig.proxy.port = recovered.port;
+        // Whether the proxy we came back to accepts v2 markers. The marker
+        // itself is not touched here (a usage-limit rotation still needs the
+        // failed child's handle); the recovery loop downgrades only the next
+        // child, and only on a confirmed 'v1'.
+        let recoveryMarkerSupport = 'unknown';
+        try {
+          // Ask with the key the recovered proxy was found with (the disk
+          // config may have changed), and trust only an identity answer: a
+          // loopback call with a stale key still gets 200, minus identity.
+          const fresh = await loadConfig().catch(() => null);
+          const probeConfig = fresh?.proxy?.apiKey
+            ? { ...runtimeConfig, proxy: { ...runtimeConfig.proxy, apiKey: fresh.proxy.apiKey } }
+            : runtimeConfig;
+          const probe = await fetchRecoveryStatus(probeConfig, recovered.port);
+          // Identity answers always carry the field (its value may be null
+          // when the current account is an API key without a UUID).
+          if (probe && probe.status && Object.hasOwn(probe.status, 'currentAccountUuid')) {
+            recoveryMarkerSupport = probe.handles ? 'v2' : 'v1';
+          }
+        } catch {}
         return {
           childEnv: {
             ...recoveryEnv,
             ANTHROPIC_BASE_URL: `http://localhost:${recovered.port}`,
           },
+          recoveryMarkerSupport,
         };
       },
       spawnClaude: (recoveryArgs, recoveryEnv) => spawn(claudeBin, recoveryArgs, {

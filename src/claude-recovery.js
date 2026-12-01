@@ -10,7 +10,12 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { parseClaudeRecoveryAccount } from './claude-auth.js';
+import {
+  parseClaudeRecoveryMarker,
+  withFreshRecoveryHandle,
+  withV1RecoveryMarker,
+  withV2RecoveryMarker,
+} from './claude-auth.js';
 import { modelQuotaLabel } from './account-manager.js';
 import { attemptCloudHandoff } from './cloud-handoff.js';
 import { redactSecrets } from './secrets.js';
@@ -61,15 +66,27 @@ function confirmedAccountRotation(recovery, childEnv) {
     return false;
   }
   const recoveryToken = childEnv?.CLAUDE_CODE_OAUTH_TOKEN;
-  const previousMarker = parseClaudeRecoveryAccount(
+  const previousMarker = parseClaudeRecoveryMarker(
     typeof recoveryToken === 'string' ? `Bearer ${recoveryToken}` : null,
   );
   const currentRecoveryToken = recovery.childEnv.CLAUDE_CODE_OAUTH_TOKEN;
-  const currentMarker = parseClaudeRecoveryAccount(
+  const currentMarker = parseClaudeRecoveryMarker(
     typeof currentRecoveryToken === 'string' ? `Bearer ${currentRecoveryToken}` : null,
   );
-  return previousMarker === recovery.previousAccountUuid
-    && currentMarker === recovery.currentAccountUuid;
+  if (!previousMarker || !currentMarker
+      || currentMarker.accountUuid !== recovery.currentAccountUuid) {
+    return false;
+  }
+  if (previousMarker.handle === null) {
+    // v1: the marker named the failed account.
+    return currentMarker.handle === null
+      && previousMarker.accountUuid === recovery.previousAccountUuid;
+  }
+  // v2: the proxy attributed the failure to THIS launch's handle; the resumed
+  // child must carry a different, fresh handle.
+  return recovery.handle === previousMarker.handle
+    && typeof currentMarker.handle === 'string'
+    && currentMarker.handle !== previousMarker.handle;
 }
 
 function freshBlocked(utilization, reset, threshold) {
@@ -1084,6 +1101,37 @@ export async function runClaudeWithRecovery({
   let loginRecoveryUsed = false;
   let suppressNextContinuationPrompt = false;
   let nextEnv = childEnv;
+  // A handle belongs to one child: a resume that did not get a new marker
+  // (timeout, connection loss, fleet wait) gets a fresh handle right before
+  // spawning, while a rotation's new marker already carries a fresh one.
+  let lastSpawnedToken = null;
+  // A connection recovery reports whether the proxy it reached accepts v2
+  // markers ('v2' | 'v1' | 'unknown'). It only changes the NEXT child: the
+  // marker a rotation of the failed child uses is never rewritten, and
+  // nothing waits on the network at spawn time. A confirmed 'v1' lowers an
+  // own v2 marker; a later confirmed 'v2' restores only a marker this loop
+  // lowered itself (an inherited or chosen v1 stays v1). 'unknown' changes
+  // nothing.
+  let markerSupport = 'unknown';
+  let loweredToV1 = false;
+  const noteMarkerSupport = result => {
+    const support = result?.recoveryMarkerSupport;
+    if (support === 'v1' || support === 'v2') markerSupport = support;
+  };
+  const adaptMarker = env => {
+    const token = env?.CLAUDE_CODE_OAUTH_TOKEN;
+    const marker = typeof token === 'string' ? parseClaudeRecoveryMarker(`Bearer ${token}`) : null;
+    if (!marker) return env;
+    if (markerSupport === 'v1' && marker.handle !== null) {
+      loweredToV1 = true;
+      return withV1RecoveryMarker(env);
+    }
+    if (markerSupport === 'v2' && loweredToV1 && marker.handle === null) {
+      loweredToV1 = false;
+      return withV2RecoveryMarker(env);
+    }
+    return env;
+  };
   let fleetRecoveryClaim = null;
   let fleetRecoveryClaimSessionId = null;
   let fleetRecoveryReleasePromise = null;
@@ -1297,6 +1345,13 @@ export async function runClaudeWithRecovery({
     let child;
     let exitPromise;
     try {
+      // Every child gets its own handle, so a resume never reuses the handle
+      // whose failures the previous child left in the proxy's ledger.
+      if (lastSpawnedToken !== null && nextEnv?.CLAUDE_CODE_OAUTH_TOKEN === lastSpawnedToken) {
+        nextEnv = withFreshRecoveryHandle(nextEnv);
+      }
+      nextEnv = adaptMarker(nextEnv);
+      lastSpawnedToken = nextEnv?.CLAUDE_CODE_OAUTH_TOKEN ?? null;
       child = spawnClaude(launchArgs, nextEnv);
       exitPromise = childExit(child);
     } catch (error) {
@@ -1378,6 +1433,7 @@ export async function runClaudeWithRecovery({
           sessionId,
           childEnv: nextEnv,
         });
+        noteMarkerSupport(recovery);
         if (recovery?.childEnv && typeof recovery.childEnv === 'object') {
           nextEnv = recovery.childEnv;
         }
@@ -1583,6 +1639,7 @@ export async function runClaudeWithRecovery({
             sessionId,
             childEnv: nextEnv,
           });
+          noteMarkerSupport(proxyRecovery);
           if (proxyRecovery?.childEnv && typeof proxyRecovery.childEnv === 'object') {
             nextEnv = proxyRecovery.childEnv;
           }

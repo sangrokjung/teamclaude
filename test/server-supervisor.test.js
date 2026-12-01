@@ -428,6 +428,10 @@ test('supervisor preserves proxy API-key authentication for remote clients', { t
 
   try {
     await waitUntil(() => status(port), 'proxy did not start');
+    // The supervisor itself advertises v2 recovery markers on status.
+    const local = await request({ host: '127.0.0.1', port, path: '/teamclaude/status' });
+    assert.equal(local.status, 200);
+    assert.equal(local.headers['x-teamclaude-recovery-handles'], '1');
     const unauthenticated = await request({
       host,
       port,
@@ -438,6 +442,7 @@ test('supervisor preserves proxy API-key authentication for remote clients', { t
     assert.equal(unauthenticated.headers['x-teamcodex-active-requests'], undefined);
     assert.equal(unauthenticated.headers['x-teamcodex-source-hash'], undefined);
     assert.equal(unauthenticated.headers['x-teamcodex-deployment-draining'], undefined);
+    assert.equal(unauthenticated.headers['x-teamclaude-recovery-handles'], undefined);
 
     const slowUnauthenticated = await new Promise((resolve, reject) => {
       let resolved = false;

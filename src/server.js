@@ -46,8 +46,9 @@ import {
 } from './codex-recovery.js';
 import {
   hasClaudeRecoveryMarker,
-  parseClaudeRecoveryAccount,
+  parseClaudeRecoveryMarker,
 } from './claude-auth.js';
+import { RecoveryLedger, rotateForHandle } from './recovery-ledger.js';
 import { classifyCreditRefusal, isApiKeyAccount, isMessageBasedCreditReason } from './api-credit.js';
 import { isRemoteAuthorized } from './proxy-auth.js';
 
@@ -782,6 +783,8 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     ? 'https://chatgpt.com/backend-api/codex'
     : 'https://api.anthropic.com');
   const hostTracker = createHostTracker(); // host CPU/RAM for /teamclaude/status
+  // Per-launch failure attribution for v2 recovery markers (see recovery-ledger.js).
+  const recoveryLedger = new RecoveryLedger();
   const proxyApiKey = config.proxy?.apiKey;
   const logDir = config.logDir || null;
   // How long a request may wait for a per-account concurrency slot to free when
@@ -1843,9 +1846,14 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       const authorization = req.headers.authorization;
       const hasRecoveryMarker = provider === 'anthropic'
         && hasClaudeRecoveryMarker(authorization);
-      const recoveryAccountUuid = provider === 'anthropic'
-        ? parseClaudeRecoveryAccount(authorization)
+      const recoveryMarker = provider === 'anthropic'
+        ? parseClaudeRecoveryMarker(authorization)
         : null;
+      const recoveryAccountUuid = recoveryMarker?.accountUuid ?? null;
+      // A v2 marker (with a per-launch handle) does not pin routing; only a v1
+      // marker keeps the legacy fail-closed pin to its account.
+      const recoveryHandle = recoveryMarker?.handle ?? null;
+      const pinnedRecoveryAccountUuid = recoveryHandle === null ? recoveryAccountUuid : null;
       const bearerKey = typeof authorization === 'string' && authorization.startsWith('Bearer ')
         ? authorization.slice('Bearer '.length)
         : null;
@@ -1994,6 +2002,14 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           });
           return;
         }
+        if (recoveryHandle !== null) {
+          // v2: rotate away from the one account whose failure ended this
+          // child's last attempts; without that evidence nothing is rotated.
+          const rotation = rotateForHandle(recoveryLedger, accountManager, recoveryHandle);
+          res.writeHead(rotation.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(rotation.body));
+          return;
+        }
         const result = accountManager.rotateActiveAccount(null, true, recoveryAccountUuid);
         if (!result.rotated) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
@@ -2080,6 +2096,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           && req.headers['x-teamcodex-status-identity'] === '1';
         res.end(JSON.stringify({
           ...accountManager.getStatus({ includeIdentity }),
+          // Capability for `teamclaude run`: this proxy understands v2 recovery
+          // markers (per-launch handle, no pin). Launchers seed v1 otherwise.
+          ...(includeIdentity && provider === 'anthropic' ? { recoveryHandles: 1 } : {}),
           host: hostTracker.sample(),
           ...(provider === 'codex'
             ? {
@@ -2271,7 +2290,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // auth401 = accounts that answered 401 after their refresh chance (cascade
         // guard input + per-request exclusion); authParked = what THIS request parked,
         // kept so a cascade can put it back.
-        const ctx = { account: null, status: null, model: null, provider, authRetried: new Set(), auth401: new Set(), authParked: [], authCascade: false, tried429: new Set(), tried5xx: new Set(), overloadRetries: 0, capacityWaits: 0, held: null, queueTimeoutMs, abortSignal: null, affinityKey: affinityKeyFor(req, '', true), upstreamFailureAvoidMs, codexCreditRefusalMs, preferredAccountUuid: recoveryAccountUuid, sawModelWeekly: false, byok: byokMatch != null, continuity, continuityDeadlineAt: null, failedFast: false, last429: null, modelFallbacks: config.modelFallbacks || null, fallbackQueue: undefined, streamRecovery, maxResponseBytes, reserveResponseBytes, releaseReservedResponseBytes, reserveAuxiliaryResponseBytes, releaseAuxiliaryResponseBytes, reserveLogResponseBytes, releaseLogResponseBytes, registerIdleLogReservation, upstreamResponseTimeoutMs, streamIdleTimeoutMs, streamTotalTimeoutMs, subscriptionRecheckIntervalMs, resetCredits: resetCreditController, resetCreditAttempts: 0, resetCreditRetried: new Set(), resetCreditBackstopYielded: false, codexOverloadHeldSince: null };
+        const ctx = { account: null, status: null, model: null, provider, authRetried: new Set(), auth401: new Set(), authParked: [], authCascade: false, tried429: new Set(), tried5xx: new Set(), overloadRetries: 0, capacityWaits: 0, held: null, queueTimeoutMs, abortSignal: null, affinityKey: affinityKeyFor(req, '', true), upstreamFailureAvoidMs, codexCreditRefusalMs, preferredAccountUuid: pinnedRecoveryAccountUuid, recoveryHandle, recoveryLedger, sawModelWeekly: false, byok: byokMatch != null, continuity, continuityDeadlineAt: null, failedFast: false, last429: null, modelFallbacks: config.modelFallbacks || null, fallbackQueue: undefined, streamRecovery, maxResponseBytes, reserveResponseBytes, releaseReservedResponseBytes, reserveAuxiliaryResponseBytes, releaseAuxiliaryResponseBytes, reserveLogResponseBytes, releaseLogResponseBytes, registerIdleLogReservation, upstreamResponseTimeoutMs, streamIdleTimeoutMs, streamTotalTimeoutMs, subscriptionRecheckIntervalMs, resetCredits: resetCreditController, resetCreditAttempts: 0, resetCreditRetried: new Set(), resetCreditBackstopYielded: false, codexOverloadHeldSince: null };
         ctx.routeLog = routeLog;
         try {
           if (isStatusRequest) {
@@ -3671,6 +3690,9 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       : fetch(upstreamUrl, { ...requestOptions, redirect: 'manual' });
     ctx.preferredAccountUuid = null;
     const upstreamRes = await upstreamRequest;
+    if (ctx.recoveryHandle) {
+      ctx.recoveryLedger?.record(ctx.recoveryHandle, account.accountUuid, upstreamRes.status);
+    }
     // Reaching here means the request was actually SENT and a response came
     // back — the request never even reaching the backend is exactly what
     // `send-failed` means, so this is proof the earlier park on THIS account
@@ -4931,6 +4953,8 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       res.end(buf.length ? buf : undefined);
     }
   } catch (err) {
+    // Any error in this attempt makes the launch's last outcome unattributable.
+    if (ctx.recoveryHandle) ctx.recoveryLedger?.record(ctx.recoveryHandle, account.accountUuid, 0);
     if (upstreamDeadline.timedOut && !res.destroyed) {
       if (continuityBoundedTimeout && replaySafe && sendSaved429(res, ctx)) return;
       console.error(`[TeamClaude] Upstream response timed out on account "${account.name}"`);
