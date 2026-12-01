@@ -1868,7 +1868,7 @@ appendFileSync(process.env.FAKE_CODEX_CALLS, JSON.stringify({
 // Fake Claude for the v2 launcher tests: a new session writes a Login expired
 // (or, with FAKE_RECORD=timeout, a timeout) record; a resume exits 0.
 const V2_FAKE_CLAUDE = `#!/usr/bin/env node
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const args = process.argv.slice(2);
 appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
@@ -1908,6 +1908,20 @@ if (sessionFlag >= 0) {
     setTimeout(() => process.exit(9), 3000);
     setInterval(() => {}, 1000);
   }
+} else if (process.env.FAKE_RECORD === 'connection' && args[0] === '--resume'
+    && readFileSync(process.env.FAKE_CLAUDE_CALLS, 'utf8').trim().split('\\n').length
+      <= Number(process.env.FAKE_LOSE_TIMES || 1)) {
+  // Lose the connection again on this resume (FAKE_LOSE_TIMES total losses).
+  const dir = join(process.env.HOME, '.claude', 'projects', 'fake');
+  appendFileSync(join(dir, args[1] + '.jsonl'), JSON.stringify({
+    type: 'assistant',
+    cwd: process.cwd(),
+    isApiErrorMessage: true,
+    error: 'server_error',
+    message: 'Unable to connect to API (ConnectionRefused)',
+  }) + '\\n');
+  process.on('SIGTERM', () => process.exit(0));
+  setInterval(() => {}, 1000);
 } else {
   setTimeout(() => process.exit(0), 20);
 }
@@ -1919,15 +1933,16 @@ function v2ControlServer(state, rotateAuth) {
   return http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/teamclaude/status') {
       const advertise = state.supervisorHeader && !state.rolledBack;
+      const identity = req.headers['x-api-key'] === 'fixture-proxy-key' && !state.staleKey;
       res.writeHead(200, {
         'content-type': 'application/json',
         ...(advertise ? { 'x-teamclaude-recovery-handles': '1' } : {}),
       });
       res.end(JSON.stringify({
         switchThreshold: 0.98,
-        currentAccount: 'account-a',
-        currentAccountUuid: 'uuid-a',
-        recoveryHandles: 1,
+        ...(identity ? { currentAccount: 'account-a', currentAccountUuid: 'uuid-a' } : {}),
+        // Like the real worker: the capability rides only on an identity answer.
+        ...(state.rolledBack || !identity ? {} : { recoveryHandles: 1 }),
         accounts: [
           { name: 'account-a', enabled: true, status: 'active', quota: {} },
           { name: 'account-b', enabled: true, status: 'active', quota: {} },
@@ -2079,30 +2094,45 @@ test('real run gives a child resumed without rotation its own handle', async t =
   assert.notEqual(after.handle, before.handle);
 });
 
-for (const scenario of [
-  { name: 'a confirmed pre-v2 proxy gives the new child v1', rolledBack: true, expectV1: true },
-  { name: 'a proxy that still supports v2 keeps v2', rolledBack: false, expectV1: false },
-]) {
-  test(`real run after a connection recovery: ${scenario.name}`, async t => {
-    const { state, rotateAuth, claudeCalls, run } = await v2RunFixture(t);
-    // The proxy is (or is not) rolled back once the first child has started.
-    const watcher = setInterval(async () => {
-      if ((await jsonLines(claudeCalls).catch(() => [])).length > 0) {
-        state.rolledBack = scenario.rolledBack;
-        clearInterval(watcher);
-      }
-    }, 5);
-    t.after(() => clearInterval(watcher));
-    const result = await run({ FAKE_RECORD: 'connection' });
-    const calls = await jsonLines(claudeCalls);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(calls.length, 2);
-    assertV2Marker(calls[0].oauthValue, 'uuid-a');
-    if (scenario.expectV1) {
-      assert.equal(calls[1].oauthValue, recoveryToken('uuid-a'));
-    } else {
-      assertV2Marker(calls[1].oauthValue, 'uuid-a');
+// Each connection loss flips the proxy to the next build in `builds`
+// ('v2' | 'v1' | 'stale-key': a v2 proxy that answers without identity).
+async function runThroughBuilds(t, builds) {
+  const fixture = await v2RunFixture(t);
+  let seen = 0;
+  const watcher = setInterval(async () => {
+    const calls = (await jsonLines(fixture.claudeCalls).catch(() => [])).length;
+    if (calls > seen && calls <= builds.length) {
+      const build = builds[calls - 1];
+      fixture.state.rolledBack = build === 'v1';
+      fixture.state.staleKey = build === 'stale-key';
     }
-    assert.equal(rotateAuth.length, 0);
-  });
+    seen = calls;
+  }, 5);
+  t.after(() => clearInterval(watcher));
+  const result = await fixture.run({ FAKE_RECORD: 'connection', FAKE_LOSE_TIMES: String(builds.length) });
+  return { ...fixture, result, calls: await jsonLines(fixture.claudeCalls) };
 }
+
+test('real run after a connection recovery to a confirmed pre-v2 proxy gives the new child v1', async t => {
+  const { result, calls, rotateAuth } = await runThroughBuilds(t, ['v1']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(calls.length, 2);
+  assertV2Marker(calls[0].oauthValue, 'uuid-a');
+  assert.equal(calls[1].oauthValue, recoveryToken('uuid-a'));
+  assert.equal(rotateAuth.length, 0);
+});
+
+test('real run restores v2 once a later recovery confirms v2 again', async t => {
+  const { result, calls } = await runThroughBuilds(t, ['v1', 'v2']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].oauthValue, recoveryToken('uuid-a'));
+  assertV2Marker(calls[2].oauthValue, 'uuid-a');
+});
+
+test('real run keeps v2 when the recovered proxy answers without identity', async t => {
+  const { result, calls } = await runThroughBuilds(t, ['stale-key']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(calls.length, 2);
+  assertV2Marker(calls[1].oauthValue, 'uuid-a');
+});

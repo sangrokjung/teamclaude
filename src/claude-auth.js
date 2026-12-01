@@ -66,6 +66,19 @@ export function withV1RecoveryMarker(env) {
   return { ...env, CLAUDE_CODE_OAUTH_TOKEN: `${RECOVERY_OAUTH_PREFIX}${encodedAccount}` };
 }
 
+// Undo withV1RecoveryMarker: an own v1 marker becomes v2 again for the same
+// account with a fresh handle. Only for a marker the launcher itself lowered.
+export function withV2RecoveryMarker(env) {
+  const token = env?.CLAUDE_CODE_OAUTH_TOKEN;
+  const marker = typeof token === 'string' ? parseClaudeRecoveryMarker(`Bearer ${token}`) : null;
+  if (!marker || marker.handle !== null) return env;
+  const encodedAccount = Buffer.from(marker.accountUuid, 'utf8').toString('base64url');
+  return {
+    ...env,
+    CLAUDE_CODE_OAUTH_TOKEN: `${RECOVERY_OAUTH_PREFIX}${encodedAccount}.${newClaudeRecoveryHandle()}`,
+  };
+}
+
 export function buildClaudeRecoveryEnv(baseEnv, accountUuid, handle = null) {
   let baseUrl;
   try {

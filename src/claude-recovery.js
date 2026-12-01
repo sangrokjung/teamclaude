@@ -10,7 +10,12 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { parseClaudeRecoveryMarker, withFreshRecoveryHandle, withV1RecoveryMarker } from './claude-auth.js';
+import {
+  parseClaudeRecoveryMarker,
+  withFreshRecoveryHandle,
+  withV1RecoveryMarker,
+  withV2RecoveryMarker,
+} from './claude-auth.js';
 import { modelQuotaLabel } from './account-manager.js';
 import { attemptCloudHandoff } from './cloud-handoff.js';
 import { redactSecrets } from './secrets.js';
@@ -1101,13 +1106,31 @@ export async function runClaudeWithRecovery({
   // spawning, while a rotation's new marker already carries a fresh one.
   let lastSpawnedToken = null;
   // A connection recovery reports whether the proxy it reached accepts v2
-  // markers ('v2' | 'v1' | 'unknown'). Only a confirmed 'v1' changes anything,
-  // and only for the NEXT child: the marker a rotation of the failed child
-  // uses is never rewritten, and nothing waits on the network at spawn time.
-  let respawnAsV1 = false;
+  // markers ('v2' | 'v1' | 'unknown'). It only changes the NEXT child: the
+  // marker a rotation of the failed child uses is never rewritten, and
+  // nothing waits on the network at spawn time. A confirmed 'v1' lowers an
+  // own v2 marker; a later confirmed 'v2' restores only a marker this loop
+  // lowered itself (an inherited or chosen v1 stays v1). 'unknown' changes
+  // nothing.
+  let markerSupport = 'unknown';
+  let loweredToV1 = false;
   const noteMarkerSupport = result => {
-    if (result?.recoveryMarkerSupport === 'v1') respawnAsV1 = true;
-    else if (result?.recoveryMarkerSupport === 'v2') respawnAsV1 = false;
+    const support = result?.recoveryMarkerSupport;
+    if (support === 'v1' || support === 'v2') markerSupport = support;
+  };
+  const adaptMarker = env => {
+    const token = env?.CLAUDE_CODE_OAUTH_TOKEN;
+    const marker = typeof token === 'string' ? parseClaudeRecoveryMarker(`Bearer ${token}`) : null;
+    if (!marker) return env;
+    if (markerSupport === 'v1' && marker.handle !== null) {
+      loweredToV1 = true;
+      return withV1RecoveryMarker(env);
+    }
+    if (markerSupport === 'v2' && loweredToV1 && marker.handle === null) {
+      loweredToV1 = false;
+      return withV2RecoveryMarker(env);
+    }
+    return env;
   };
   let fleetRecoveryClaim = null;
   let fleetRecoveryClaimSessionId = null;
@@ -1327,7 +1350,7 @@ export async function runClaudeWithRecovery({
       if (lastSpawnedToken !== null && nextEnv?.CLAUDE_CODE_OAUTH_TOKEN === lastSpawnedToken) {
         nextEnv = withFreshRecoveryHandle(nextEnv);
       }
-      if (respawnAsV1) nextEnv = withV1RecoveryMarker(nextEnv);
+      nextEnv = adaptMarker(nextEnv);
       lastSpawnedToken = nextEnv?.CLAUDE_CODE_OAUTH_TOKEN ?? null;
       child = spawnClaude(launchArgs, nextEnv);
       exitPromise = childExit(child);

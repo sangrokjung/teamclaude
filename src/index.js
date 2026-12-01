@@ -3307,8 +3307,17 @@ async function runCommand(clientArgsOverride = null) {
         // child, and only on a confirmed 'v1'.
         let recoveryMarkerSupport = 'unknown';
         try {
-          const probe = await fetchRecoveryStatus(runtimeConfig, recovered.port);
-          if (probe) recoveryMarkerSupport = probe.handles ? 'v2' : 'v1';
+          // Ask with the key the recovered proxy was found with (the disk
+          // config may have changed), and trust only an identity answer: a
+          // loopback call with a stale key still gets 200, minus identity.
+          const fresh = await loadConfig().catch(() => null);
+          const probeConfig = fresh?.proxy?.apiKey
+            ? { ...runtimeConfig, proxy: { ...runtimeConfig.proxy, apiKey: fresh.proxy.apiKey } }
+            : runtimeConfig;
+          const probe = await fetchRecoveryStatus(probeConfig, recovered.port);
+          if (probe && typeof probe.status?.currentAccountUuid === 'string') {
+            recoveryMarkerSupport = probe.handles ? 'v2' : 'v1';
+          }
         } catch {}
         return {
           childEnv: {
