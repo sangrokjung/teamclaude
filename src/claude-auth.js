@@ -41,6 +41,21 @@ export function newClaudeRecoveryHandle() {
   return randomBytes(16).toString('base64url');
 }
 
+// Give a child its own handle: an own v2 marker in `env` gets a fresh handle
+// (same account), anything else (v1, external OAuth, none) is returned as-is.
+// A handle must never be shared by two Claude children, or one child's failure
+// could be consumed by the other's recovery.
+export function withFreshRecoveryHandle(env) {
+  const token = env?.CLAUDE_CODE_OAUTH_TOKEN;
+  const marker = typeof token === 'string' ? parseClaudeRecoveryMarker(`Bearer ${token}`) : null;
+  if (!marker || marker.handle === null) return env;
+  const encodedAccount = Buffer.from(marker.accountUuid, 'utf8').toString('base64url');
+  return {
+    ...env,
+    CLAUDE_CODE_OAUTH_TOKEN: `${RECOVERY_OAUTH_PREFIX}${encodedAccount}.${newClaudeRecoveryHandle()}`,
+  };
+}
+
 export function buildClaudeRecoveryEnv(baseEnv, accountUuid, handle = null) {
   let baseUrl;
   try {

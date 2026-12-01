@@ -97,6 +97,7 @@ import {
   newClaudeRecoveryHandle,
   parseClaudeRecoveryAccount,
   parseClaudeRecoveryMarker,
+  withFreshRecoveryHandle,
 } from './claude-auth.js';
 import { refreshClaudeModelOptions } from './claude-model-options.js';
 import {
@@ -2892,7 +2893,12 @@ async function refreshLaunchModelOptions(childEnv) {
 
 async function seedClaudeRecoveryAccount(config, childEnv) {
   // Preserve any inherited credential; it may be a real external OAuth token.
-  if (Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN')) return;
+  // An inherited own v2 marker (a nested run) keeps its account but gets this
+  // launch's own handle, so the parent's failures are never ours.
+  if (Object.hasOwn(childEnv, 'CLAUDE_CODE_OAUTH_TOKEN')) {
+    childEnv.CLAUDE_CODE_OAUTH_TOKEN = withFreshRecoveryHandle(childEnv).CLAUDE_CODE_OAUTH_TOKEN;
+    return;
+  }
 
   const port = Number(config.proxy?.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return;
@@ -2926,6 +2932,12 @@ async function recoverExpiredClaudeLogin(config, childEnv) {
   const marker = parseClaudeRecoveryMarker(
     typeof recoveryToken === 'string' ? `Bearer ${recoveryToken}` : null,
   );
+  // A token that looks like our marker but does not parse must not turn into
+  // an unmarked rotation (which would move the global account blindly).
+  if (marker === null && typeof recoveryToken === 'string'
+      && hasClaudeRecoveryMarker(`Bearer ${recoveryToken}`)) {
+    return { rotated: false, reason: 'rotation-unavailable' };
+  }
   const failedAccountUuid = marker?.accountUuid ?? null;
   const handle = marker?.handle ?? null;
   const headers = {};

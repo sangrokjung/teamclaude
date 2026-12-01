@@ -8,6 +8,7 @@ import { AccountManager } from '../src/account-manager.js';
 import {
   buildClaudeRecoveryEnv,
   newClaudeRecoveryHandle,
+  withFreshRecoveryHandle,
   parseClaudeRecoveryAccount,
   parseClaudeRecoveryMarker,
 } from '../src/claude-auth.js';
@@ -129,22 +130,63 @@ test('v2 markers parse, v1 stays handle-free, malformed handles are rejected', (
   ), /malformed/);
 });
 
-test('recovery ledger: only a failure status on a known account is rotatable', () => {
-  let now = 1_000;
-  const ledger = new RecoveryLedger({ maxEntries: 2, ttlMs: 100, now: () => now });
-  ledger.record('h1', 'uuid-b', 429);
-  assert.equal(ledger.failedAccountUuid('h1'), 'uuid-b');
+test('every child gets its own handle; v1 and external tokens are left alone', () => {
+  const env = { CLAUDE_CODE_OAUTH_TOKEN: v2Token('uuid-a'), OTHER: '1' };
+  const fresh = withFreshRecoveryHandle(env);
+  const before = parseClaudeRecoveryMarker(`Bearer ${env.CLAUDE_CODE_OAUTH_TOKEN}`);
+  const after = parseClaudeRecoveryMarker(`Bearer ${fresh.CLAUDE_CODE_OAUTH_TOKEN}`);
+  assert.equal(after.accountUuid, 'uuid-a');
+  assert.notEqual(after.handle, before.handle);
+  assert.equal(fresh.OTHER, '1');
+  assert.notEqual(fresh, env, 'input is not mutated');
+  const v1 = buildClaudeRecoveryEnv({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:1' }, 'uuid-a');
+  assert.equal(withFreshRecoveryHandle(v1), v1);
+  const external = { CLAUDE_CODE_OAUTH_TOKEN: 'external-oauth' };
+  assert.equal(withFreshRecoveryHandle(external), external);
+  assert.equal(withFreshRecoveryHandle({}).CLAUDE_CODE_OAUTH_TOKEN, undefined);
+});
+
+test('recovery ledger names one failed account and never guesses between overlapping ones', () => {
+  let now = 1_000_000;
+  const ledger = new RecoveryLedger({ now: () => now });
+  ledger.record('h', 'uuid-b', 429);
+  assert.equal(ledger.failedAccountUuid('h'), 'uuid-b');
   for (const status of [401, 402, 403]) {
-    ledger.record('h1', 'uuid-b', status);
-    assert.equal(ledger.failedAccountUuid('h1'), 'uuid-b');
+    ledger.record('h', 'uuid-b', status);
+    assert.equal(ledger.failedAccountUuid('h'), 'uuid-b');
   }
-  ledger.record('h1', 'uuid-c', 200);
-  assert.equal(ledger.failedAccountUuid('h1'), null, 'a later success clears attribution');
-  ledger.record('h1', 'uuid-c', 0);
-  assert.equal(ledger.failedAccountUuid('h1'), null, 'a transport error is not attributable');
-  ledger.record('h1', 'uuid-b', 429);
-  now += 101;
-  assert.equal(ledger.failedAccountUuid('h1'), null, 'expired');
+  ledger.record('h', 'uuid-b', 200);
+  assert.equal(ledger.failedAccountUuid('h'), null, 'a later success on the same account clears it');
+
+  // A/401 then a parallel B success: A is still the failed account.
+  ledger.record('h2', 'uuid-a', 401);
+  now += 1_000;
+  ledger.record('h2', 'uuid-b', 200);
+  assert.equal(ledger.failedAccountUuid('h2'), 'uuid-a');
+  // A/401 and B/429 from parallel requests: ambiguous, in either order.
+  ledger.record('h2', 'uuid-b', 429);
+  assert.equal(ledger.failedAccountUuid('h2'), null);
+  ledger.record('h3', 'uuid-b', 429);
+  ledger.record('h3', 'uuid-a', 401);
+  assert.equal(ledger.failedAccountUuid('h3'), null);
+  // A transport error near the newest failure also makes it ambiguous.
+  ledger.record('h4', 'uuid-a', 401);
+  ledger.record('h4', 'uuid-c', 0);
+  assert.equal(ledger.failedAccountUuid('h4'), null);
+  ledger.record('h5', 'uuid-a', 0);
+  assert.equal(ledger.failedAccountUuid('h5'), null, 'a transport error alone is not attributable');
+  // An old failure on another account does not overlap a fresh one.
+  ledger.record('h6', 'uuid-b', 429);
+  now += 31_000;
+  ledger.record('h6', 'uuid-a', 401);
+  assert.equal(ledger.failedAccountUuid('h6'), 'uuid-a');
+  // Too old by the time /rotate asks.
+  now += 10 * 60 * 1000 + 1;
+  assert.equal(ledger.failedAccountUuid('h6'), null);
+});
+
+test('recovery ledger is bounded', () => {
+  const ledger = new RecoveryLedger({ maxEntries: 2 });
   ledger.record('h1', 'uuid-a', 429);
   ledger.record('h2', 'uuid-a', 429);
   ledger.record('h3', 'uuid-a', 429);
@@ -204,31 +246,86 @@ test('a queued v2 request takes whichever account frees first', async t => {
 });
 
 test('rotate abandons the account that actually failed, not the marker account', async t => {
-  const { manager } = makeManager(['a', 'b', 'c']);
-  // A busy, B answers with an exhaustion 429, C is idle but lower priority.
+  const { manager } = makeManager(['a', 'b']);
+  // The marker names A, A is busy, the request goes to B and B is exhausted.
   const held = await manager.acquireAccount(null, 0, null, null, MODEL);
   assert.equal(held.accountUuid, 'uuid-a');
-  const upstream = await startUpstream(t, { 'fixture-b': 'exhausted', 'fixture-c': 'exhausted' });
+  const upstream = await startUpstream(t, { 'fixture-b': 'exhausted' });
   const port = await startProxy(t, manager, upstream.port);
   const handle = newClaudeRecoveryHandle();
   const token = v2Token('uuid-a', handle);
 
   const response = await sendMessage(port, token);
   assert.equal(response.status, 429);
-  const lastTried = upstream.seen.at(-1).replace('Bearer fixture-', 'uuid-');
+  assert.deepEqual(upstream.seen, ['Bearer fixture-b']);
   manager.releaseAccount(held);
 
   const first = await rotate(port, token);
   assert.equal(first.status, 200, JSON.stringify(first.body));
   assert.equal(first.body.rotated, true);
   assert.equal(first.body.handle, handle);
-  assert.equal(first.body.previousAccountUuid, lastTried);
-  assert.notEqual(first.body.previousAccountUuid, 'uuid-a');
-  assert.notEqual(first.body.currentAccountUuid, lastTried);
+  assert.equal(first.body.previousAccountUuid, 'uuid-b');
+  assert.equal(first.body.currentAccountUuid, 'uuid-a');
 
   const again = await rotate(port, token);
   assert.equal(again.status, 409, 'one failure rotates at most once');
   assert.equal(again.body.error.type, 'attribution_unknown');
+});
+
+test('rotate refuses when two accounts failed for the same child at about the same time', async t => {
+  const { manager } = makeManager(['a', 'b', 'c']);
+  const upstream = await startUpstream(t, { 'fixture-a': 'exhausted', 'fixture-b': 'exhausted' });
+  const port = await startProxy(t, manager, upstream.port);
+  const token = v2Token('uuid-a');
+  // A and B both answer with exhaustion inside one request's failover walk.
+  const response = await sendMessage(port, token);
+  assert.equal(response.status, 200);
+  assert.deepEqual(upstream.seen, ['Bearer fixture-a', 'Bearer fixture-b', 'Bearer fixture-c']);
+  const result = await rotate(port, token);
+  assert.equal(result.status, 409);
+  assert.equal(result.body.error.type, 'attribution_unknown');
+});
+
+test('after a v2 rotation the resumed session does not go back to the failed home account', async t => {
+  const { manager } = makeManager(['a', 'b']);
+  const behavior = { 'fixture-a': 'busy' };
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const key = req.headers.authorization?.replace(/^Bearer /, '');
+    seen.push(key);
+    if (behavior[key] === 'busy') {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1' });
+      res.end('{"type":"error","error":{"type":"rate_limit_error","message":"busy"}}');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => close(upstream));
+  const port = await startProxy(t, manager, upstreamPort, { rateLimitFailovers: 0 });
+  const send = token => fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      'x-claude-code-session-id': 'session-1',
+    },
+    body: JSON.stringify({ model: MODEL, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+
+  const first = v2Token('uuid-a');
+  assert.equal((await send(first)).status, 429);
+  assert.deepEqual(seen, ['fixture-a']);
+  const rotation = await rotate(port, first);
+  assert.equal(rotation.status, 200, JSON.stringify(rotation.body));
+  assert.equal(rotation.body.previousAccountUuid, 'uuid-a');
+
+  // A is healthy again, and it is still this session's affinity home.
+  delete behavior['fixture-a'];
+  const resumed = await send(v2Token(rotation.body.currentAccountUuid));
+  assert.equal(resumed.status, 200);
+  assert.deepEqual(seen, ['fixture-a', 'fixture-b'], 'the resumed request is dispatched on B');
 });
 
 test('rotate refuses without an attributable failure and leaves the account alone', async t => {

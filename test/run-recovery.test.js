@@ -2001,4 +2001,32 @@ if (sessionFlag >= 0) {
     assert.equal(result.status, 9, `${failing}: ${result.stderr}`);
     assert.equal((await jsonLines(claudeCalls)).length, 1, `${failing}: no resume`);
   }
+
+  // A nested run inherits its parent's v2 marker: same account, own handle.
+  mode = 'match';
+  await writeFile(claudeCalls, '');
+  const parentHandle = 'P'.repeat(22);
+  const parentToken = `${recoveryToken('uuid-z')}.${parentHandle}`;
+  await runCli(['run'], {
+    cwd: project,
+    env: { ...env, CLAUDE_CODE_OAUTH_TOKEN: parentToken },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const nested = await jsonLines(claudeCalls);
+  const nestedMarker = parseClaudeRecoveryMarker(`Bearer ${nested[0].oauthValue}`);
+  assert.equal(nestedMarker.accountUuid, 'uuid-z');
+  assert.notEqual(nestedMarker.handle, parentHandle);
+  assert.notEqual(rotateAuth.at(-1), `Bearer ${parentToken}`, 'the parent handle is never rotated');
+
+  // A marker-looking token that does not parse never becomes an unmarked rotation.
+  await writeFile(claudeCalls, '');
+  const rotatesBefore = rotateAuth.length;
+  const malformed = await runCli(['run'], {
+    cwd: project,
+    env: { ...env, CLAUDE_CODE_OAUTH_TOKEN: `${recoveryToken('uuid-a')}.bad` },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  assert.equal(malformed.status, 9, malformed.stderr);
+  assert.equal((await jsonLines(claudeCalls)).length, 1);
+  assert.equal(rotateAuth.length, rotatesBefore, 'no /rotate call for a malformed marker');
 });

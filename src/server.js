@@ -48,7 +48,7 @@ import {
   hasClaudeRecoveryMarker,
   parseClaudeRecoveryMarker,
 } from './claude-auth.js';
-import { RecoveryLedger } from './recovery-ledger.js';
+import { RecoveryLedger, rotateForHandle } from './recovery-ledger.js';
 import { classifyCreditRefusal, isApiKeyAccount, isMessageBasedCreditReason } from './api-credit.js';
 import { isRemoteAuthorized } from './proxy-auth.js';
 
@@ -2002,28 +2002,15 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           });
           return;
         }
-        let failedAccountUuid = recoveryAccountUuid;
         if (recoveryHandle !== null) {
-          // v2: rotate away from the account whose failure ended this launch's
-          // LAST upstream attempt. Without that evidence nothing is rotated.
-          failedAccountUuid = recoveryLedger.failedAccountUuid(recoveryHandle);
-          if (failedAccountUuid === null) {
-            res.writeHead(409, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-              type: 'error',
-              error: {
-                type: 'attribution_unknown',
-                message: 'No attributable upstream failure for this launch.',
-              },
-            }));
-            return;
-          }
+          // v2: rotate away from the one account whose failure ended this
+          // child's last attempts; without that evidence nothing is rotated.
+          const rotation = rotateForHandle(recoveryLedger, accountManager, recoveryHandle);
+          res.writeHead(rotation.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(rotation.body));
+          return;
         }
-        const result = accountManager.rotateActiveAccount(null, true, failedAccountUuid);
-        if (result.rotated && recoveryHandle !== null) {
-          recoveryLedger.forget(recoveryHandle);
-          result.handle = recoveryHandle;
-        }
+        const result = accountManager.rotateActiveAccount(null, true, recoveryAccountUuid);
         if (!result.rotated) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({

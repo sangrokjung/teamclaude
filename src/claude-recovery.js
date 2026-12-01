@@ -10,7 +10,7 @@ import {
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { parseClaudeRecoveryMarker } from './claude-auth.js';
+import { parseClaudeRecoveryMarker, withFreshRecoveryHandle } from './claude-auth.js';
 import { modelQuotaLabel } from './account-manager.js';
 import { attemptCloudHandoff } from './cloud-handoff.js';
 import { redactSecrets } from './secrets.js';
@@ -1066,7 +1066,7 @@ export async function runClaudeWithRecovery({
     nextArgs = ['--session-id', sessionId, ...nextArgs];
   } else if (selector.kind === 'ambiguous') {
     if (selector.resolverSafe !== true || typeof resolveSessionId !== 'function') {
-      return childExit(spawnClaude(claudeArgs, childEnv));
+      return childExit(spawnClaude(claudeArgs, withFreshRecoveryHandle(childEnv)));
     }
   }
 
@@ -1309,6 +1309,9 @@ export async function runClaudeWithRecovery({
     let child;
     let exitPromise;
     try {
+      // Every child gets its own handle, so a resume never reuses the handle
+      // whose failures the previous child left in the proxy's ledger.
+      nextEnv = withFreshRecoveryHandle(nextEnv);
       child = spawnClaude(launchArgs, nextEnv);
       exitPromise = childExit(child);
     } catch (error) {
