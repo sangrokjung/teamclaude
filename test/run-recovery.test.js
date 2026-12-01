@@ -607,10 +607,15 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
   assert.equal(manager.currentIndex, 1);
 });
 
-test('real run fails closed when its seeded recovery account cannot serve the request', async t => {
+test('real run fails closed when its seeded recovery account is unavailable, and unpins only when it is merely capped', async t => {
   const scenarios = [
+    // Unavailable pinned account: fail closed, never reroute to B.
     { name: 'quota-blocked A to healthy B', quotaBlocked: true },
+    // Available but at its concurrency cap while B is free: unpin this request
+    // and serve it on B instead of queueing behind A (2026-12-01).
     { name: 'capped A to free B', quotaBlocked: false },
+    // Both capped: nothing can serve right now, so the pin stays (no reroute).
+    { name: 'capped A with capped B', quotaBlocked: false, bothCapped: true },
   ];
 
   for (const scenario of scenarios) {
@@ -688,9 +693,17 @@ process.exit(response.status === 200 ? 0 : 9);
         );
         assert.equal(held.accountUuid, 'uuid-a');
       }
+      let heldB = null;
+      if (scenario.bothCapped) {
+        heldB = await manager.acquireAccount(
+          null, 0, null, null, 'claude-sonnet-4-6', 'uuid-b',
+        );
+        assert.equal(heldB.accountUuid, 'uuid-b');
+      }
       manager.currentIndex = 0;
       st.after(() => {
         if (held) manager.releaseAccount(held);
+        if (heldB) manager.releaseAccount(heldB);
       });
 
       const proxy = createProxyServer(manager, {
@@ -735,12 +748,22 @@ process.exit(response.status === 200 ? 0 : 9);
         manager.releaseAccount(held);
         held = null;
       }
+      if (heldB) {
+        manager.releaseAccount(heldB);
+        heldB = null;
+      }
 
-      assert.equal(result.status, 9, result.stderr);
       assert.equal(calls.length, 1);
       assert.equal(calls[0].oauthValue, recoveryToken('uuid-a'));
-      assert.equal(calls[0].responseStatus, 429);
-      assert.deepEqual(upstreamAuth, []);
+      if (scenario.quotaBlocked || scenario.bothCapped) {
+        assert.equal(result.status, 9, result.stderr);
+        assert.equal(calls[0].responseStatus, 429);
+        assert.deepEqual(upstreamAuth, []);
+      } else {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(calls[0].responseStatus, 200);
+        assert.deepEqual(upstreamAuth, ['Bearer fixture-b']);
+      }
     });
   }
 });

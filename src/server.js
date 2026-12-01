@@ -3212,6 +3212,25 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       // continuity deadline already bounds this wait; client abort still
       // removes it immediately. Preserve an explicit queueTimeoutMs: 0 opt-out.
       let acquireTimeoutMs = ctx.queueTimeoutMs;
+      // A recovery marker (seeded by `teamclaude run` at every launch) pins the
+      // request to one account. When that account is still available but merely
+      // at its concurrency cap while another account can serve right now, the
+      // pin only adds queueing latency: a fleet node waited up to the full
+      // continuity deadline (~5 min) behind its pinned account while other
+      // accounts had free slots (2026-12-01). Drop the pin for THIS request and
+      // route normally. An unavailable, removed or excluded preferred account
+      // keeps the fail-closed path (acquire returns null, no other account).
+      let unpinned = false;
+      if (typeof ctx.preferredAccountUuid === 'string') {
+        const pinned = accountManager.accounts.find(a => a.accountUuid === ctx.preferredAccountUuid);
+        if (pinned && accountManager._isAvailable(pinned, ctx.model, { scope: creditScope() })
+            && !accountManager._hasCapacity(pinned)
+            && !(excludeForSelect && excludeForSelect.has(pinned))
+            && hasUsable(excludeForSelect)) {
+          ctx.preferredAccountUuid = null;
+          unpinned = true;
+        }
+      }
       const preferred = typeof ctx.preferredAccountUuid === 'string'
         ? accountManager.accounts.find(a => a.accountUuid === ctx.preferredAccountUuid)
         : null;
@@ -3244,7 +3263,9 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       account = routed.account;
       if (account) {
         ctx.held = account;
-        if (ctx.routeLog && ctx.provider === 'anthropic') logRoute(ctx, account, routed.via, Date.now() - acquireStartedAt);
+        if (ctx.routeLog && ctx.provider === 'anthropic') {
+          logRoute(ctx, account, unpinned ? 'unpin' : routed.via, Date.now() - acquireStartedAt);
+        }
       }
     }
 
