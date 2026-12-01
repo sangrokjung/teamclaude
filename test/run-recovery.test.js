@@ -84,6 +84,15 @@ function recoveryToken(accountUuid) {
   return `teamclaude-local-recovery:${Buffer.from(accountUuid).toString('base64url')}`;
 }
 
+// These tests run the worker (createProxyServer) without its supervisor; the
+// supervisor is what adds this header on /teamclaude/status.
+function asSupervisor(server) {
+  server.prependListener('request', (req, res) => {
+    if (req.url === '/teamclaude/status') res.setHeader('x-teamclaude-recovery-handles', '1');
+  });
+  return server;
+}
+
 // A proxy advertising `recoveryHandles` gets a v2 marker: the account plus a
 // random per-launch handle (docs/specs/2026-12-01-recovery-handle-attribution.md).
 function assertV2Marker(token, accountUuid) {
@@ -509,12 +518,12 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
     },
   ], 0.98, 0);
   manager.currentIndex = 1;
-  const controlServer = createProxyServer(manager, {
+  const controlServer = asSupervisor(createProxyServer(manager, {
     provider: 'anthropic',
     proxy: { apiKey: 'fixture-proxy-key' },
     activeWarmup: false,
     upstream: 'http://127.0.0.1:1',
-  });
+  }));
   const port = await listen(controlServer);
   t.after(() => {
     controlServer.closeAllConnections();
@@ -708,14 +717,14 @@ process.exit(response.status === 200 ? 0 : 9);
         if (held) manager.releaseAccount(held);
       });
 
-      const proxy = createProxyServer(manager, {
+      const proxy = asSupervisor(createProxyServer(manager, {
         provider: 'anthropic',
         proxy: { apiKey: 'fixture-proxy-key' },
         upstream: `http://127.0.0.1:${upstreamPort}`,
         activeWarmup: false,
         continuityMode: false,
         overflowQueueTimeoutMs: 50,
-      });
+      }));
       const port = await listen(proxy);
       st.after(() => {
         proxy.closeAllConnections();
@@ -835,12 +844,12 @@ if (resume >= 0 && args.at(-1) !== 'continue') {
     },
   ], 0.98, 0);
   manager.currentIndex = 1;
-  const controlServer = createProxyServer(manager, {
+  const controlServer = asSupervisor(createProxyServer(manager, {
     provider: 'anthropic',
     proxy: { apiKey: 'fixture-proxy-key' },
     activeWarmup: false,
     upstream: 'http://127.0.0.1:1',
-  });
+  }));
   const port = await listen(controlServer);
   t.after(() => {
     controlServer.closeAllConnections();
@@ -1895,10 +1904,14 @@ if (sessionFlag >= 0) {
   await writeFile(join(bin, 'claude'), fakeClaude, { mode: 0o755 });
 
   let mode = 'match';
+  let supervisorHeader = true;
   const rotateAuth = [];
   const controlServer = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/teamclaude/status') {
-      res.writeHead(200, { 'content-type': 'application/json' });
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        ...(supervisorHeader ? { 'x-teamclaude-recovery-handles': '1' } : {}),
+      });
       res.end(JSON.stringify({
         switchThreshold: 0.98,
         currentAccount: 'account-a',
@@ -1970,6 +1983,16 @@ if (sessionFlag >= 0) {
   const resumed = parseClaudeRecoveryMarker(`Bearer ${calls[1].oauthValue}`);
   assert.notEqual(resumed.handle, first.handle, 'the resumed child gets a fresh handle');
   assert.equal(rotateAuth[0], `Bearer ${calls[0].oauthValue}`);
+
+  // A worker advertising v2 behind an older supervisor (no header): the
+  // supervisor would 403 a v2 marker, so the launcher must keep v1.
+  supervisorHeader = false;
+  mode = 'match';
+  await writeFile(claudeCalls, '');
+  await runCli(['run'], { cwd: project, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const workerOnly = await jsonLines(claudeCalls);
+  assert.equal(workerOnly[0].oauthValue, recoveryToken('uuid-a'));
+  supervisorHeader = true;
 
   for (const failing of ['mismatch', 'attribution-unknown']) {
     mode = failing;

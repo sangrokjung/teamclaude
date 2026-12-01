@@ -607,6 +607,10 @@ async function superviseServerCommand() {
       res.setHeader('x-teamcodex-active-requests', String(activePublicRequests));
       res.setHeader('x-teamcodex-source-hash', RUNTIME_SOURCE_HASH);
       res.setHeader('x-teamcodex-deployment-draining', deploymentDraining ? '1' : '0');
+      // The supervisor validates recovery markers too, so a v2 marker is safe
+      // only when THIS supervisor parses it — not merely its worker (a worker
+      // replaced under an older supervisor advertises v2 in the JSON body).
+      res.setHeader('x-teamclaude-recovery-handles', '1');
     }
     const contentLength = req.headers['content-length'];
     const bypassAdmission = req.method === 'GET'
@@ -2902,15 +2906,17 @@ async function seedClaudeRecoveryAccount(config, childEnv) {
       signal: AbortSignal.timeout(1500),
     });
     if (!response.ok) return;
+    const supervisorHandles = response.headers.get('x-teamclaude-recovery-handles') === '1';
     const status = await response.json();
     if (typeof status?.currentAccountUuid !== 'string'
         || status.currentAccountUuid.length === 0) return;
-    // A proxy that understands v2 markers gets a per-launch handle instead of
-    // a pin; an older proxy would reject it, so it keeps the v1 marker.
+    // A proxy whose supervisor AND worker understand v2 markers gets a
+    // per-launch handle instead of a pin; either one older would reject it,
+    // so anything less keeps the v1 marker.
     childEnv.CLAUDE_CODE_OAUTH_TOKEN = buildClaudeRecoveryEnv(
       childEnv,
       status.currentAccountUuid,
-      status.recoveryHandles === 1 ? newClaudeRecoveryHandle() : null,
+      supervisorHandles && status.recoveryHandles === 1 ? newClaudeRecoveryHandle() : null,
     ).CLAUDE_CODE_OAUTH_TOKEN;
   } catch {}
 }

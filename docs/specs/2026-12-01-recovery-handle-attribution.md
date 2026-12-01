@@ -33,14 +33,14 @@ v2 표지 요청은 `ctx.preferredAccountUuid = null`, `ctx.recoveryHandle = han
 
 ### R5. 실행기
 
-- `seedClaudeRecoveryAccount`: status에 `recoveryHandles: 1`이 있을 때만 v2 표지를 심는다. 없으면(아직 새 서버가 아님) v1 그대로. 새 실행기가 옛 서버에 붙어도 403이 나지 않는다.
+- `seedClaudeRecoveryAccount`: status 본문의 `recoveryHandles: 1`(워커)과 응답 헤더 `x-teamclaude-recovery-handles: 1`(supervisor)이 **둘 다** 있을 때만 v2 표지를 심는다. 하나라도 없으면 v1 그대로. supervisor도 표지 형식을 검사하므로, 워커만 교체된 옛 supervisor에 v2를 보내면 403이 난다. 새 실행기가 옛 서버에 붙어도 403이 나지 않는다.
 - `recoverExpiredClaudeLogin`: v2 표지면 응답의 `handle`이 자기 handle과 같은지 확인하고, `previousAccountUuid`는 서버가 귀속한 값을 받아들인다(표지 UUID와 같을 필요 없음). 새 자식 환경은 새 계정 UUID와 **새 handle**의 v2 표지. 409 `attribution_unknown`은 `rotation-unavailable`(재개 안 함).
 - `confirmedAccountRotation`: v2면 이전 표지의 handle과 `recovery.handle`이 같고, 새 표지 UUID가 `currentAccountUuid`이며 새 handle이 이전과 다를 때만 인정. v1은 지금 조건 그대로.
 - `refreshLaunchModelOptions`는 v2 표지의 UUID를 그대로 쓴다.
 
 ### R6. status 능력 표시
 
-`/teamclaude/status`가 신원 포함 응답(실행기가 쓰는 것)에 `recoveryHandles: 1`을 넣는다. 화면 소비자(CLI·TUI·메뉴바)는 읽지 않는다.
+워커는 `/teamclaude/status` 신원 포함 응답(실행기가 쓰는 것)에 `recoveryHandles: 1`을 넣고, supervisor는 인증을 통과한 status 응답에 헤더 `x-teamclaude-recovery-handles: 1`을 붙인다. 화면 소비자(CLI·TUI·메뉴바)는 읽지 않는다.
 
 ## 받아들이는 위험
 
@@ -60,7 +60,7 @@ v2 표지 요청은 `ctx.preferredAccountUuid = null`, `ctx.recoveryHandle = han
 3. v2 요청이 B에서 429(소진)로 실패한 뒤 `/rotate`는 B를 실패 계정으로 교체하고, 응답의 `previousAccountUuid`가 B다. A가 표지 UUID여도 마찬가지다.
 4. 기록 없음·마지막 성공·네트워크 오류 뒤의 `/rotate`는 409 `attribution_unknown`이고 현재 계정이 바뀌지 않는다.
 5. v1 표지는 기존 테스트(`test/run-recovery.test.js`의 고정 시나리오, `test/server-rotation.test.js`) 그대로 통과한다.
-6. 실행기: status에 `recoveryHandles`가 없으면 v1, 있으면 v2를 심는다. v2 회전 성공 시 새 표지는 새 계정·새 handle이다. handle이 다르게 돌아오면 재개하지 않는다.
+6. 실행기: status 본문 `recoveryHandles`와 supervisor 헤더가 둘 다 있으면 v2, 하나라도 없으면 v1을 심는다. v2 회전 성공 시 새 표지는 새 계정·새 handle이다. handle이 다르게 돌아오면 재개하지 않는다.
 7. 형식이 틀린 v2 표지(`.` 뒤 길이·문자 불일치)는 supervisor와 워커 모두 403.
 
 ## 검증
@@ -70,6 +70,6 @@ v2 표지 요청은 `ctx.preferredAccountUuid = null`, `ctx.recoveryHandle = han
 
 ## 배포와 되돌리기
 
-1. 머지 뒤 허브 고정 설치본의 바뀐 파일(`src/claude-auth.js`, `src/server.js`, `src/account-manager.js`, `src/index.js`, `src/claude-recovery.js`)을 `~/.local/share/teamclaude-install-backup/2026-12-01/`에 백업하고 교체, 22:30 뒤 진행 중 요청을 확인하고 `com.qjc.teamclaude` 재기동. 서버가 먼저 바뀌어도 옛 실행기는 v1만 쓰므로 동작이 같다.
+1. 머지 뒤 허브 고정 설치본의 바뀐 파일(`src/claude-auth.js`, `src/server.js`, `src/index.js`, `src/claude-recovery.js`, 새 `src/recovery-ledger.js`)을 `~/.local/share/teamclaude-install-backup/2026-12-01/`에 백업하고 교체, 22:30 뒤 진행 중 요청을 확인하고 `com.qjc.teamclaude` 재기동. supervisor까지 새로 떠야 한다(워커만 교체하면 헤더가 없어 실행기는 계속 v1, team-fleet 배포도 `hub-disk-not-live-runtime`으로 막힌다). 서버가 먼저 바뀌어도 옛 실행기는 v1만 쓰므로 동작이 같다.
 2. 노드 실행기는 team-fleet 릴리스로 배포. 새 실행기는 서버가 `recoveryHandles`를 알릴 때만 v2를 쓰므로 순서가 어긋나도 깨지지 않는다.
 3. 되돌리기: 백업 파일을 되돌려 놓고 재기동. 노드는 이전 릴리스로 되돌린다. 서버만 되돌리면 status에 `recoveryHandles`가 없어 새 실행기도 새로 시작하는 세션부터 v1로 돌아간다. 이미 v2 표지로 떠 있는 세션은 옛 서버에서 403을 받으므로, 서버 되돌리기 전에 그 노드 실행기를 먼저 되돌리거나 세션을 다시 시작한다.
