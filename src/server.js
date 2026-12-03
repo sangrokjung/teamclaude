@@ -90,6 +90,31 @@ export function isTransientNetworkError(err) {
   return nested.length > 0 && nested.every(inner => TRANSIENT_NETWORK_CODES.has(inner?.code));
 }
 
+// One-line diagnosis of an upstream failure for the hub log. Undici reports
+// most dispatch failures as a bare "fetch failed" and hides the real reason
+// (connect timeout, reset, DNS) in `cause`; AggregateError keeps per-address
+// codes in `errors[]`. Without these the 2026-12-01/03 bursts were
+// undiagnosable. Codes and short messages only — never headers or bodies.
+export function describeNetworkError(err) {
+  if (!err || typeof err !== 'object') return String(err);
+  const parts = [];
+  const seen = new Set();
+  const visit = (e, depth) => {
+    if (!e || typeof e !== 'object' || seen.has(e) || depth > 3) return;
+    seen.add(e);
+    const code = e.code ? String(e.code) : '';
+    const msg = String(e.message || '').replace(/\s+/g, ' ').slice(0, 160);
+    const text = [code, msg].filter(Boolean).join(': ');
+    if (text) parts.push(text);
+    if (Array.isArray(e.errors)) for (const inner of e.errors.slice(0, 4)) visit(inner, depth + 1);
+    visit(e.cause, depth + 1);
+  };
+  visit(err, 0);
+  const [head, ...rest] = parts;
+  if (!head) return String(err);
+  return rest.length ? `${head} [cause: ${rest.join(' <- ')}]` : head;
+}
+
 function requestUpstreamRaw(url, { method, headers, body, signal }) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
@@ -4990,7 +5015,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       return;
     }
 
-    console.error(`[TeamClaude] Upstream error (account "${account.name}"):`, err.message);
+    console.error(`[TeamClaude] Upstream error (account "${account.name}"):`, describeNetworkError(err));
 
     if (logDir) {
       appendLogSection(metadataOnlyLog
