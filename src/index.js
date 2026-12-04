@@ -14,6 +14,7 @@ import { assertSafeProxyConfig, loadOrCreateConfig, loadConfig, atomicConfigUpda
 import { AccountManager } from './account-manager.js';
 import { creditStampMatchesConfig, isApiKeyAccount, normalizeCreditExhausted } from './api-credit.js';
 import { createProxyServer } from './server.js';
+import { applyConnectAttemptTimeout } from './net-tuning.js';
 import { isLoopbackAddress, isRemoteAuthorized } from './proxy-auth.js';
 import { bindPublicHosts, isOwnIpv4LoopbackProbe, resolveBindHosts } from './bind-hosts.js';
 import { importCredentials, loginOAuth, fetchProfile, refreshAccessToken, isTokenExpiringSoon } from './oauth.js';
@@ -354,6 +355,7 @@ function isDaemonOutput() {
 
 async function serverCommand() {
   if (isDaemonOutput()) installTimestampedConsole();
+  applyConnectAttemptTimeout();
   if (process.env[SUPERVISED_WORKER_ENV] === '1') {
     await proxyWorkerCommand();
     return;
