@@ -20,7 +20,13 @@ export function resolveConnectAttemptTimeoutMs(env = process.env) {
   return value;
 }
 
-export function applyConnectAttemptTimeout(env = process.env, netModule = net) {
+// Returns the applied value, or null when the runtime lacks the setter
+// (Node < 18.17). Never throws: a missing tuning knob must not stop the hub.
+export function applyConnectAttemptTimeout(env = process.env, netModule = net, log = console) {
+  if (typeof netModule?.setDefaultAutoSelectFamilyAttemptTimeout !== 'function') {
+    log?.warn?.('[TeamClaude] This Node lacks net.setDefaultAutoSelectFamilyAttemptTimeout (needs >=18.17); keeping the runtime default connect attempt timeout');
+    return null;
+  }
   const ms = resolveConnectAttemptTimeoutMs(env);
   netModule.setDefaultAutoSelectFamilyAttemptTimeout(ms);
   return ms;
