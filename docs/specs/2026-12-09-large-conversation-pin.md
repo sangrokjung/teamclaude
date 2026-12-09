@@ -23,13 +23,15 @@ Intent: [docs/intents/2026-12-09-large-conversation-pin.md](../intents/2026-12-0
 - home마다 대기 목록을 둔다(`Map<account, records[]>`). `releaseAccount(home)` 때:
   - big 기록은 먼저 들어온 것부터 **한 번의 release에 하나씩** 꺼낸다(새 규칙이면 큰 대화끼리 자리를 다투므로).
   - 작은 기록은 첫 release에 모두 꺼낸다(새 규칙에서도 기다리지 않으므로 경쟁 대상이 아님. 참고용).
-  - 꺼낸 기록의 대기 시간 = 지금 − t0.
-- 상한(`maxWaitMs × 2`, 기본 120초) 안에 꺼내지지 않으면 타임아웃 기록으로 끝낸다(`unref` 타이머). 기록 수는 home당 1,000개로 자른다(넘치면 가장 오래된 것을 타임아웃으로 끝냄).
+  - 꺼낸 기록의 대기 시간 = 지금 − t0 (결과 `freed`).
+  - release 시점에 home이 그 기록을 받을 수 없으면(삭제됨·비활성·한도 소진·회피 중, 기록의 모델 기준 `_isAvailable` 읽기 전용 판정) 대기 표본이 아니므로 `unavailable`로 끝낸다.
+- 상한(`maxWaitMs × 2`, 기본 120초) 안에 꺼내지지 않으면 `timeout`으로 끝낸다(`unref` 타이머). 기록 수는 home당 1,000개로 자르고 넘친 가장 오래된 것은 `evicted`로 끝낸다(타임아웃과 구별).
+- 계정 번호는 기록을 만든 순간의 번호를 저장한다(이후 계정 삭제로 번호가 밀려도 Route 줄과 맞음).
 - 한계: 실제로는 넘어간 요청이 home 자리를 차지하지 않으므로 이 추정은 낙관적이다. big끼리의 경쟁만 흉내 낸다.
 
 ### S3. 기록 줄
 
-`[TeamClaude] PinShadow s=<해시> g=<갈래> home=#<번호> acct=#<넘어간 번호> tok=<토큰|-1> big=<0|1> wait=<ms|timeout>`. 해시 라벨은 Route 줄과 같은 함수. 계정 이름·원문 ID·토큰 값 없음.
+`[TeamClaude] PinShadow s=<해시> g=<갈래> home=#<번호> acct=#<넘어간 번호> tok=<토큰|-1> big=<0|1> wait=<ms|timeout|unavailable|evicted>`. 해시 라벨은 Route 줄과 같은 함수. 계정 이름·원문 ID·토큰 값 없음.
 
 ### S4. 설정·스위치
 
@@ -47,6 +49,8 @@ Intent: [docs/intents/2026-12-09-large-conversation-pin.md](../intents/2026-12-0
 5. `mode=off`·`TEAMCLAUDE_PIN_LARGE=off`·`routeLog:false`에서는 기록 0줄.
 6. 배정 결과(`via`·계정)는 shadow 유무와 관계없이 같다(기존 테스트 전부 통과).
 7. 줄에 원문 세션 ID·에이전트 ID·토큰 값이 없다.
+8. release 전에 home이 비활성·삭제되면 `unavailable`, home당 상한을 넘겨 버린 기록은 `evicted`, 계정 번호는 기록 시점 값.
+9. 비스트리밍 응답 usage도 대화 크기로 기록된다.
 
 ## 테스트
 

@@ -93,6 +93,7 @@ test('an unreleased home closes the record as a timeout after twice the max wait
   await new Promise(r => setTimeout(r, 80));
   assert.equal(records.length, 1);
   assert.equal(records[0].waitedMs, null);
+  assert.equal(records[0].outcome, 'timeout');
 });
 
 test('unknown size counts as small and is reported as -1', async () => {
@@ -117,6 +118,46 @@ test('failover-excluded homes and non-spill routes are not recorded', async () =
   am.releaseAccount(failover.account);
   am.releaseAccount(first.account);
   assert.equal(records.length, 0);
+});
+
+test('a home that became unusable before its release closes as unavailable, not as a wait', async () => {
+  const { am, records } = fleet(2);
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  const first = await acquire(am, key);
+  await acquire(am, key);
+  am.setEnabled(first.account, false);
+  am.releaseAccount(first.account);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].outcome, 'unavailable');
+  assert.equal(records[0].waitedMs, null);
+});
+
+test('records dropped by the per-home bound close as evicted, not as timeouts', async () => {
+  const { am, records } = fleet(2);
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  await acquire(am, key);
+  const home = am.accounts[0];
+  for (let i = 0; i < 1001; i++) am._recordPinShadow(home, key, am.accounts[1], 'm');
+  assert.equal(records.length, 1);
+  assert.equal(records[0].outcome, 'evicted');
+});
+
+test('account numbers are the ones at spill time even after a removal re-indexes', async () => {
+  const { am, records } = fleet(3);
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  const first = await acquire(am, key);
+  const spill = await acquire(am, key);
+  const homeIdx = first.account.index;
+  const spillIdx = spill.account.index;
+  am.removeAccount(homeIdx);
+  am.releaseAccount(first.account);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].home, homeIdx);
+  assert.equal(records[0].account, spillIdx);
+  assert.equal(records[0].outcome, 'unavailable', 'a removed home cannot be waited for');
 });
 
 test('mode off records nothing', async () => {
@@ -186,6 +227,42 @@ test('server: SSE usage sizes the conversation and the spill is logged without r
   assert.equal(shadow.length, 1, lines.join('\n'));
   assert.match(shadow[0], /s=[0-9a-f]{8} g=main home=#\d acct=#\d tok=150010 big=1 wait=\d+$/);
   assert.ok(!shadow[0].includes(sessionId));
+});
+
+test('server: a non-streamed response body also sizes the conversation', async () => {
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ model: 'm', usage: { input_tokens: 7, cache_read_input_tokens: 120_000, output_tokens: 3 } }));
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(1), 0.98, 0, 1);
+  measureAll(am);
+  const noted = [];
+  const orig = am.notePromptTokens.bind(am);
+  am.notePromptTokens = (key, tokens) => { noted.push([key, tokens]); orig(key, tokens); };
+  const proxy = createProxyServer(am, {
+    proxy: { apiKey: `fixture-${randomUUID()}` }, upstream: `http://127.0.0.1:${upstreamPort}`, activeWarmup: false,
+  });
+  const port = await listen(proxy);
+  const log = console.log;
+  console.log = () => {};
+  try {
+    await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-claude-code-session-id': randomUUID() },
+      body: '{"model":"m"}',
+    }).then(r => r.arrayBuffer());
+  } finally {
+    console.log = log;
+    upstream.close();
+    proxy.close();
+  }
+  assert.equal(noted.length, 1);
+  assert.equal(noted[0][1], 120_007);
+  assert.equal(typeof noted[0][0].sessionId, 'string', 'recorded against the session key');
 });
 
 test('server: TEAMCLAUDE_PIN_LARGE=off disables the shadow', () => {

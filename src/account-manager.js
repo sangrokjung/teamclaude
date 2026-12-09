@@ -358,11 +358,13 @@ export class AccountManager {
   }
 
   /** A spill off a capped home: time how long until the home frees a slot. */
-  _recordPinShadow(home, affinityKey, account) {
+  _recordPinShadow(home, affinityKey, account, model = null) {
     if (this.pinLarge.mode === 'off' || typeof this.onPinShadow !== 'function') return;
     const tokens = this._promptTokens.get(affinityKey) ?? -1;
     const record = {
-      t0: Date.now(), home, account, key: affinityKey, tokens,
+      t0: Date.now(), home, model, key: affinityKey, tokens,
+      // Indexes as of the spill: a later removeAccount re-indexes the array.
+      homeIndex: home.index, accountIndex: account.index,
       big: tokens >= this.pinLarge.minTokens, timer: null,
     };
     let queue = this._pinShadowQueues.get(home);
@@ -371,13 +373,18 @@ export class AccountManager {
       this._pinShadowQueues.set(home, queue);
     }
     queue.push(record);
-    record.timer = setTimeout(() => this._finishPinShadow(record, null), this.pinLarge.maxWaitMs * 2);
+    record.timer = setTimeout(() => this._finishPinShadow(record, 'timeout'), this.pinLarge.maxWaitMs * 2);
     record.timer.unref?.();
-    if (queue.length > PIN_SHADOW_MAX_PER_HOME) this._finishPinShadow(queue[0], null);
+    if (queue.length > PIN_SHADOW_MAX_PER_HOME) this._finishPinShadow(queue[0], 'evicted');
   }
 
-  /** Close a shadow record once (`waitedMs` null = timed out) and emit it. */
-  _finishPinShadow(record, waitedMs) {
+  /**
+   * Close a shadow record once and emit it. `outcome`: 'freed' (the home
+   * took it after `waitedMs`), 'timeout' (no slot within twice the max wait),
+   * 'unavailable' (the home could no longer serve it when a slot freed) or
+   * 'evicted' (dropped by the per-home memory bound).
+   */
+  _finishPinShadow(record, outcome, waitedMs = null) {
     const queue = this._pinShadowQueues.get(record.home);
     const i = queue ? queue.indexOf(record) : -1;
     if (i < 0) return;
@@ -386,8 +393,8 @@ export class AccountManager {
     clearTimeout(record.timer);
     try {
       this.onPinShadow?.({
-        key: record.key, home: record.home.index, account: record.account.index,
-        tokens: record.tokens, big: record.big, waitedMs,
+        key: record.key, home: record.homeIndex, account: record.accountIndex,
+        tokens: record.tokens, big: record.big, outcome, waitedMs,
       });
     } catch { /* logging must never break a release */ }
   }
@@ -395,14 +402,24 @@ export class AccountManager {
   /**
    * The home just freed a slot. Under the pin rule the oldest waiting big
    * conversation takes it (one per release); small spills would not have
-   * waited at all, so every one of them closes on the first release.
+   * waited at all, so every one of them closes on the first release. A home
+   * that can no longer serve the record (removed, disabled, exhausted,
+   * steered away) is not a finished wait: those records close 'unavailable'.
    */
   _settlePinShadow(home) {
     const queue = this._pinShadowQueues.get(home);
     if (!queue) return;
     const now = Date.now();
-    const big = queue.find(r => r.big);
-    for (const r of queue.filter(r => !r.big || r === big)) this._finishPinShadow(r, now - r.t0);
+    const registered = this.accounts[home.index] === home && !this._isAvoided(home);
+    let bigTaken = false;
+    for (const r of [...queue]) {
+      if (!registered || !this._isAvailable(home, r.model, { readOnly: true })) {
+        this._finishPinShadow(r, 'unavailable');
+      } else if (!r.big || !bigTaken) {
+        if (r.big) bigTaken = true;
+        this._finishPinShadow(r, 'freed', now - r.t0);
+      }
+    }
   }
 
   _setVia(via) {
@@ -744,7 +761,7 @@ export class AccountManager {
         // Shadow only the spills a pin rule could change: the home was merely
         // at its cap, not failover-excluded for this request.
         if (via === 'spill' && !(exclude && exclude.has(home)) && !this._hasCapacity(home)) {
-          this._recordPinShadow(home, affinityKey, account);
+          this._recordPinShadow(home, affinityKey, account, model);
         }
       } else {
         this._setVia('pick');

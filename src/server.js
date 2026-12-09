@@ -3167,7 +3167,7 @@ function routeLabels(key) {
 /** One line per closed large-conversation pin shadow record (see AccountManager._recordPinShadow). */
 function logPinShadow(record) {
   const { s, g } = routeLabels(record.key);
-  const wait = record.waitedMs == null ? 'timeout' : record.waitedMs;
+  const wait = record.outcome === 'freed' ? record.waitedMs : record.outcome;
   console.log(`[TeamClaude] PinShadow s=${s} g=${g} home=#${record.home} acct=#${record.account} tok=${record.tokens} big=${record.big ? 1 : 0} wait=${wait}`);
 }
 
