@@ -29,6 +29,8 @@ const CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
 const CODEX_MODEL_UNSUPPORTED_TTL_MS = 30 * 60 * 1000;
 const CODEX_MODEL_UNSUPPORTED_MAX_ENTRIES = 64;
 const MODEL_WEEKLY_MAX_ENTRIES = 64;
+// Pending large-conversation pin shadow records per home (memory bound).
+const PIN_SHADOW_MAX_PER_HOME = 1000;
 
 /** Coerce a per-account / global concurrency cap to a positive integer, else fallback. */
 function coerceMaxConcurrent(value, fallback) {
@@ -338,6 +340,93 @@ export class AccountManager {
     // synchronously by the caller right after that call (route log), so it is
     // always the reason for THAT acquisition.
     this._lastVia = null;
+    // Large-conversation pin, stage 1 (shadow): measure what "wait for the
+    // home instead of spilling" would cost, without changing any routing.
+    // See docs/specs/2026-12-09-large-conversation-pin.md.
+    this.pinLarge = { mode: 'off', minTokens: 100_000, maxWaitMs: 60_000 };
+    this.onPinShadow = null;              // (record) => void, set by the server
+    this._promptTokens = new WeakMap();   // affinity key → last prompt size
+    this._pinShadowQueues = new Map();    // home account → pending records
+  }
+
+  /** Remember the last observed prompt size (tokens) of an affinity key. */
+  notePromptTokens(affinityKey, tokens) {
+    if (this.pinLarge.mode === 'off') return;
+    if (affinityKey == null || (typeof affinityKey !== 'object' && typeof affinityKey !== 'function')) return;
+    if (!(Number.isFinite(tokens) && tokens > 0)) return;
+    this._promptTokens.set(affinityKey, tokens);
+  }
+
+  /** A spill off a capped home: time how long until the home frees a slot. */
+  _recordPinShadow(home, affinityKey, account, model = null) {
+    if (this.pinLarge.mode === 'off' || typeof this.onPinShadow !== 'function') return;
+    const tokens = this._promptTokens.get(affinityKey) ?? -1;
+    const record = {
+      t0: Date.now(), home, model, key: affinityKey, tokens,
+      // Indexes as of the spill: a later removeAccount re-indexes the array.
+      homeIndex: home.index, accountIndex: account.index,
+      big: tokens >= this.pinLarge.minTokens, timer: null,
+    };
+    let queue = this._pinShadowQueues.get(home);
+    if (!queue) {
+      queue = [];
+      this._pinShadowQueues.set(home, queue);
+    }
+    queue.push(record);
+    record.timer = setTimeout(() => this._finishPinShadow(
+      record, this._pinHomeCanServe(record) ? 'timeout' : 'unavailable'), this.pinLarge.maxWaitMs * 2);
+    record.timer.unref?.();
+    if (queue.length > PIN_SHADOW_MAX_PER_HOME) this._finishPinShadow(queue[0], 'evicted');
+  }
+
+  /**
+   * Close a shadow record once and emit it. `outcome`: 'freed' (the home
+   * took it after `waitedMs`), 'timeout' (no slot within twice the max wait),
+   * 'unavailable' (the home could no longer serve it when a slot freed) or
+   * 'evicted' (dropped by the per-home memory bound).
+   */
+  _finishPinShadow(record, outcome, waitedMs = null) {
+    const queue = this._pinShadowQueues.get(record.home);
+    const i = queue ? queue.indexOf(record) : -1;
+    if (i < 0) return;
+    queue.splice(i, 1);
+    if (queue.length === 0) this._pinShadowQueues.delete(record.home);
+    clearTimeout(record.timer);
+    try {
+      this.onPinShadow?.({
+        key: record.key, home: record.homeIndex, account: record.accountIndex,
+        tokens: record.tokens, big: record.big, outcome, waitedMs,
+      });
+    } catch { /* logging must never break a release */ }
+  }
+
+  /** Could the record's home still serve it (registered, not steered away, available for its model)? */
+  _pinHomeCanServe(record) {
+    const home = record.home;
+    return this.accounts[home.index] === home && !this._isAvoided(home)
+      && this._isAvailable(home, record.model, { readOnly: true });
+  }
+
+  /**
+   * The home just freed a slot. Under the pin rule the oldest waiting big
+   * conversation takes it (one per release); small spills would not have
+   * waited at all, so every one of them closes on the first release. A home
+   * that can no longer serve the record (removed, disabled, exhausted,
+   * steered away) is not a finished wait: those records close 'unavailable'.
+   */
+  _settlePinShadow(home) {
+    const queue = this._pinShadowQueues.get(home);
+    if (!queue) return;
+    const now = Date.now();
+    let bigTaken = false;
+    for (const r of [...queue]) {
+      if (!this._pinHomeCanServe(r)) {
+        this._finishPinShadow(r, 'unavailable');
+      } else if (!r.big || !bigTaken) {
+        if (r.big) bigTaken = true;
+        this._finishPinShadow(r, 'freed', now - r.t0);
+      }
+    }
   }
 
   _setVia(via) {
@@ -676,6 +765,11 @@ export class AccountManager {
         else if (!home) via = 'new';
         else if (homeUsable) via = 'spill';
         this._setVia(via);
+        // Shadow only the spills a pin rule could change: the home was merely
+        // at its cap, not failover-excluded for this request.
+        if (via === 'spill' && !(exclude && exclude.has(home)) && !this._hasCapacity(home)) {
+          this._recordPinShadow(home, affinityKey, account, model);
+        }
       } else {
         this._setVia('pick');
       }
@@ -1015,6 +1109,7 @@ export class AccountManager {
     // is still accepted for convenience/tests.
     const account = this._resolve(accountOrIndex);
     if (account && account.inflight > 0) account.inflight--;
+    if (account && this._pinShadowQueues.size > 0) this._settlePinShadow(account);
     this._drainWaiters();
   }
 

@@ -865,6 +865,12 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     return sessionAffinityKeys.keyFor(`${sessionId}\u0000${agent}\u0000${model}`);
   };
   const routeLog = config.routeLog !== false;
+  // Large-conversation pin, stage 1: shadow records only (no routing change).
+  // TEAMCLAUDE_PIN_LARGE=off|shadow overrides config `largeConversationPin`.
+  if (provider === 'anthropic') {
+    accountManager.pinLarge = resolveLargeConversationPin(config.largeConversationPin, process.env.TEAMCLAUDE_PIN_LARGE, routeLog);
+    accountManager.onPinShadow = accountManager.pinLarge.mode === 'off' ? null : logPinShadow;
+  }
   // After an upstream failure is passed through unreplayed, steer the client's
   // own retry to a different account for this long (0 disables). See
   // AccountManager.noteUpstreamFailure.
@@ -3147,15 +3153,38 @@ function codexRecoveryResponseHeaders(req, body, ctx, method, headers = {}) {
  * name or credentials), how it was chosen, and how long the acquire waited.
  */
 function logRoute(ctx, account, via, waitedMs) {
-  const key = ctx.affinityKey;
-  let s = '-';
-  let g = '-';
-  if (key && typeof key.sessionId === 'string') {
-    const [session, agent] = key.sessionId.split('\u0000');
-    s = routeLabel(session);
-    g = agent ? routeLabel(agent) : 'main';
-  }
+  const { s, g } = routeLabels(ctx.affinityKey);
   console.log(`[TeamClaude] Route s=${s} g=${g} acct=#${account.index} via=${via ?? 'none'} held=${waitedMs}`);
+}
+
+/** Hashed session / subagent labels of an affinity key ('-' when not session-keyed). */
+function routeLabels(key) {
+  if (!(key && typeof key.sessionId === 'string')) return { s: '-', g: '-' };
+  const [session, agent] = key.sessionId.split('\u0000');
+  return { s: routeLabel(session), g: agent ? routeLabel(agent) : 'main' };
+}
+
+/** One line per closed large-conversation pin shadow record (see AccountManager._recordPinShadow). */
+function logPinShadow(record) {
+  const { s, g } = routeLabels(record.key);
+  const wait = record.outcome === 'freed' ? record.waitedMs : record.outcome;
+  console.log(`[TeamClaude] PinShadow s=${s} g=${g} home=#${record.home} acct=#${record.account} tok=${record.tokens} big=${record.big ? 1 : 0} wait=${wait}`);
+}
+
+/**
+ * Effective large-conversation pin settings. Stage 1 only knows 'off' and
+ * 'shadow'; 'on' is not implemented yet and degrades to 'shadow'. Without a
+ * route log there is nowhere to write the records, so the shadow is off.
+ */
+export function resolveLargeConversationPin(raw, envMode, routeLog = true) {
+  const cfg = raw && typeof raw === 'object' ? raw : {};
+  const minTokens = Number.isFinite(cfg.minTokens) && cfg.minTokens > 0 ? cfg.minTokens : 100_000;
+  const maxWaitMs = Number.isFinite(cfg.maxWaitMs) && cfg.maxWaitMs > 0 ? cfg.maxWaitMs : 60_000;
+  const requested = typeof envMode === 'string' && envMode.trim() ? envMode.trim().toLowerCase() : cfg.mode;
+  let mode = requested === 'off' ? 'off' : 'shadow';
+  if (requested === 'on') console.log('[TeamClaude] largeConversationPin "on" is not available yet — recording in shadow mode');
+  if (!routeLog) mode = 'off';
+  return { mode, minTokens, maxWaitMs };
 }
 
 async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir) {
@@ -4796,6 +4825,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         ctx.releaseAuxiliaryResponseBytes,
         parseStreamUsage,
         upstreamRes.headers.get('content-encoding'),
+        promptTokensSink(ctx, accountManager),
       );
       if (outcome.limitExceeded && !res.headersSent && !res.destroyed) {
         ctx.status = 502;
@@ -4957,7 +4987,8 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
           }
         }
       } else {
-        extractUsageFromBody(buf, account, accountManager);
+        const promptTokens = extractUsageFromBody(buf, account, accountManager);
+        promptTokensSink(ctx, accountManager)?.(promptTokens);
         responseCompleted = isCompletedCodexResponse(buf);
       }
       if (ctx.provider === 'codex' && isCodexInferenceRequest(req)
@@ -5142,11 +5173,12 @@ async function streamResponse(
   releaseAuxiliaryResponseBytes = () => {},
   parseUsage = true,
   contentEncoding = null,
+  onPromptTokens = null,
 ) {
   const reader = webStream.getReader();
   // Per-stream usage state: the response model from message_start prices the
   // output tokens reported later by message_delta (API-key spend ledger).
-  const usageState = {};
+  const usageState = { onPromptTokens };
   // Usage-parsing side buffer, kept as RAW BYTES and split on the SSE event
   // boundary as bytes ("\n\n" is ASCII, so the split can never land inside a
   // multi-byte UTF-8 sequence). Reservations are in raw bytes too, so the
@@ -5505,7 +5537,9 @@ function parseSSEUsage(event, account, accountManager, usageState = {}) {
   try {
     const data = JSON.parse(dataLine.slice(6));
     if (data.type === 'message_start' && data.message?.usage) {
-      accountManager.updateUsage(account, sumInputTokens(data.message.usage), 0);
+      const promptTokens = sumInputTokens(data.message.usage);
+      accountManager.updateUsage(account, promptTokens, 0);
+      usageState.onPromptTokens?.(promptTokens);
       // Input side now; message_delta carries the cumulative output total,
       // so message_start's provisional output count is not charged.
       usageState.model = data.message.model;
@@ -5533,16 +5567,31 @@ function parseSSEUsage(event, account, accountManager, usageState = {}) {
   }
 }
 
+/** Fold a non-streamed body's usage into the account; returns its prompt tokens (0 if none). */
 function extractUsageFromBody(buffer, account, accountManager) {
   try {
     const json = JSON.parse(buffer.toString());
     if (json.usage) {
-      accountManager.updateUsage(account, sumInputTokens(json.usage), json.usage.output_tokens);
+      const promptTokens = sumInputTokens(json.usage);
+      accountManager.updateUsage(account, promptTokens, json.usage.output_tokens);
       accountManager.recordApiSpend?.(account, json.usage, json.model);
+      return promptTokens;
     }
   } catch {
     // not JSON or no usage
   }
+  return 0;
+}
+
+/**
+ * Where an Anthropic inference response's prompt size goes: the request's
+ * affinity key (large-conversation pin). null when nothing should record it.
+ */
+function promptTokensSink(ctx, accountManager) {
+  if (ctx.provider !== 'anthropic' || ctx.affinityKey == null
+      || typeof accountManager.notePromptTokens !== 'function') return null;
+  const key = ctx.affinityKey;
+  return tokens => accountManager.notePromptTokens(key, tokens);
 }
 
 // Seconds a client should wait before ANY account can serve again, derived from
