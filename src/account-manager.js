@@ -373,7 +373,8 @@ export class AccountManager {
       this._pinShadowQueues.set(home, queue);
     }
     queue.push(record);
-    record.timer = setTimeout(() => this._finishPinShadow(record, 'timeout'), this.pinLarge.maxWaitMs * 2);
+    record.timer = setTimeout(() => this._finishPinShadow(
+      record, this._pinHomeCanServe(record) ? 'timeout' : 'unavailable'), this.pinLarge.maxWaitMs * 2);
     record.timer.unref?.();
     if (queue.length > PIN_SHADOW_MAX_PER_HOME) this._finishPinShadow(queue[0], 'evicted');
   }
@@ -399,6 +400,13 @@ export class AccountManager {
     } catch { /* logging must never break a release */ }
   }
 
+  /** Could the record's home still serve it (registered, not steered away, available for its model)? */
+  _pinHomeCanServe(record) {
+    const home = record.home;
+    return this.accounts[home.index] === home && !this._isAvoided(home)
+      && this._isAvailable(home, record.model, { readOnly: true });
+  }
+
   /**
    * The home just freed a slot. Under the pin rule the oldest waiting big
    * conversation takes it (one per release); small spills would not have
@@ -410,10 +418,9 @@ export class AccountManager {
     const queue = this._pinShadowQueues.get(home);
     if (!queue) return;
     const now = Date.now();
-    const registered = this.accounts[home.index] === home && !this._isAvoided(home);
     let bigTaken = false;
     for (const r of [...queue]) {
-      if (!registered || !this._isAvailable(home, r.model, { readOnly: true })) {
+      if (!this._pinHomeCanServe(r)) {
         this._finishPinShadow(r, 'unavailable');
       } else if (!r.big || !bigTaken) {
         if (r.big) bigTaken = true;

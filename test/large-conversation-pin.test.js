@@ -133,6 +133,41 @@ test('a home that became unusable before its release closes as unavailable, not 
   assert.equal(records[0].waitedMs, null);
 });
 
+test('a home disabled before the observation window ends closes as unavailable even without a release', async () => {
+  const { am, records } = fleet(2, { maxWaitMs: 15 });
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  const first = await acquire(am, key);
+  await acquire(am, key);
+  am.setEnabled(first.account, false);
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(records.length, 1);
+  assert.equal(records[0].outcome, 'unavailable');
+});
+
+test('a home steered away or out of quota at release closes as unavailable', async () => {
+  for (const spoil of [
+    (am, a) => am.noteUpstreamFailure(a, null, 60_000),
+    (am, a) => am.updateQuota(a.index, {
+      'anthropic-ratelimit-unified-5h-utilization': '1',
+      'anthropic-ratelimit-unified-5h-reset': String(Math.floor((Date.now() + HOUR) / 1000)),
+    }),
+  ]) {
+    const { am, records } = fleet(2);
+    am.usageLimitGrace = false;
+    const key = {};
+    am.notePromptTokens(key, 150_000);
+    const first = await acquire(am, key);
+    await acquire(am, key);
+    const log = console.log;
+    console.log = () => {};
+    try { spoil(am, first.account); } finally { console.log = log; }
+    am.releaseAccount(first.account);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].outcome, 'unavailable');
+  }
+});
+
 test('records dropped by the per-home bound close as evicted, not as timeouts', async () => {
   const { am, records } = fleet(2);
   const key = {};
