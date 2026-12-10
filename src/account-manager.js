@@ -21,6 +21,16 @@ import {
   readCreditConfig,
 } from './api-credit.js';
 import { computeApiCost, normalizeApiPricing } from './api-pricing.js';
+import {
+  clearPinTimers,
+  drainPinWaiter,
+  enqueuePinWaiter,
+  notePinQueueFull,
+  notePromptTokens,
+  pinWaitTarget,
+  recordPinShadow,
+  settlePinShadow,
+} from './large-conversation-pin.js';
 
 const REFRESH_SWEEP_RETRY_MS = 5 * 60 * 1000;
 export const SEND_FAILED_COOLDOWN_MS = 30 * 1000;
@@ -29,8 +39,6 @@ const CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
 const CODEX_MODEL_UNSUPPORTED_TTL_MS = 30 * 60 * 1000;
 const CODEX_MODEL_UNSUPPORTED_MAX_ENTRIES = 64;
 const MODEL_WEEKLY_MAX_ENTRIES = 64;
-// Pending large-conversation pin shadow records per home (memory bound).
-const PIN_SHADOW_MAX_PER_HOME = 1000;
 
 /** Coerce a per-account / global concurrency cap to a positive integer, else fallback. */
 function coerceMaxConcurrent(value, fallback) {
@@ -340,93 +348,30 @@ export class AccountManager {
     // synchronously by the caller right after that call (route log), so it is
     // always the reason for THAT acquisition.
     this._lastVia = null;
-    // Large-conversation pin, stage 1 (shadow): measure what "wait for the
-    // home instead of spilling" would cost, without changing any routing.
-    // See docs/specs/2026-12-09-large-conversation-pin.md.
+    // Large-conversation pin (src/large-conversation-pin.js): 'shadow' only
+    // measures what "wait for the home instead of spilling" would cost; 'on'
+    // makes a big conversation wait for its capped home. See
+    // docs/specs/2026-12-09-large-conversation-pin.md and -pin-on.md.
     this.pinLarge = { mode: 'off', minTokens: 100_000, maxWaitMs: 60_000 };
     this.onPinShadow = null;              // (record) => void, set by the server
+    this.onPin = null;                    // (pin wait) => void, set by the server
     this._promptTokens = new WeakMap();   // affinity key → last prompt size
     this._pinShadowQueues = new Map();    // home account → pending records
   }
 
   /** Remember the last observed prompt size (tokens) of an affinity key. */
   notePromptTokens(affinityKey, tokens) {
-    if (this.pinLarge.mode === 'off') return;
-    if (affinityKey == null || (typeof affinityKey !== 'object' && typeof affinityKey !== 'function')) return;
-    if (!(Number.isFinite(tokens) && tokens > 0)) return;
-    this._promptTokens.set(affinityKey, tokens);
+    notePromptTokens(this, affinityKey, tokens);
   }
 
-  /** A spill off a capped home: time how long until the home frees a slot. */
+  /** Shadow mode: a spill off a capped home — time how long until the home frees a slot. */
   _recordPinShadow(home, affinityKey, account, model = null) {
-    if (this.pinLarge.mode === 'off' || typeof this.onPinShadow !== 'function') return;
-    const tokens = this._promptTokens.get(affinityKey) ?? -1;
-    const record = {
-      t0: Date.now(), home, model, key: affinityKey, tokens,
-      // Indexes as of the spill: a later removeAccount re-indexes the array.
-      homeIndex: home.index, accountIndex: account.index,
-      big: tokens >= this.pinLarge.minTokens, timer: null,
-    };
-    let queue = this._pinShadowQueues.get(home);
-    if (!queue) {
-      queue = [];
-      this._pinShadowQueues.set(home, queue);
-    }
-    queue.push(record);
-    record.timer = setTimeout(() => this._finishPinShadow(
-      record, this._pinHomeCanServe(record) ? 'timeout' : 'unavailable'), this.pinLarge.maxWaitMs * 2);
-    record.timer.unref?.();
-    if (queue.length > PIN_SHADOW_MAX_PER_HOME) this._finishPinShadow(queue[0], 'evicted');
+    recordPinShadow(this, home, affinityKey, account, model);
   }
 
-  /**
-   * Close a shadow record once and emit it. `outcome`: 'freed' (the home
-   * took it after `waitedMs`), 'timeout' (no slot within twice the max wait),
-   * 'unavailable' (the home could no longer serve it when a slot freed) or
-   * 'evicted' (dropped by the per-home memory bound).
-   */
-  _finishPinShadow(record, outcome, waitedMs = null) {
-    const queue = this._pinShadowQueues.get(record.home);
-    const i = queue ? queue.indexOf(record) : -1;
-    if (i < 0) return;
-    queue.splice(i, 1);
-    if (queue.length === 0) this._pinShadowQueues.delete(record.home);
-    clearTimeout(record.timer);
-    try {
-      this.onPinShadow?.({
-        key: record.key, home: record.homeIndex, account: record.accountIndex,
-        tokens: record.tokens, big: record.big, outcome, waitedMs,
-      });
-    } catch { /* logging must never break a release */ }
-  }
-
-  /** Could the record's home still serve it (registered, not steered away, available for its model)? */
-  _pinHomeCanServe(record) {
-    const home = record.home;
-    return this.accounts[home.index] === home && !this._isAvoided(home)
-      && this._isAvailable(home, record.model, { readOnly: true });
-  }
-
-  /**
-   * The home just freed a slot. Under the pin rule the oldest waiting big
-   * conversation takes it (one per release); small spills would not have
-   * waited at all, so every one of them closes on the first release. A home
-   * that can no longer serve the record (removed, disabled, exhausted,
-   * steered away) is not a finished wait: those records close 'unavailable'.
-   */
+  /** Shadow mode: the home just freed a slot — close the records it would have served. */
   _settlePinShadow(home) {
-    const queue = this._pinShadowQueues.get(home);
-    if (!queue) return;
-    const now = Date.now();
-    let bigTaken = false;
-    for (const r of [...queue]) {
-      if (!this._pinHomeCanServe(r)) {
-        this._finishPinShadow(r, 'unavailable');
-      } else if (!r.big || !bigTaken) {
-        if (r.big) bigTaken = true;
-        this._finishPinShadow(r, 'freed', now - r.t0);
-      }
-    }
+    settlePinShadow(this, home);
   }
 
   _setVia(via) {
@@ -986,6 +931,15 @@ export class AccountManager {
   /** acquireAccount body; `route` (manager-created, or null) receives the routing reason. */
   async _acquire(exclude, timeoutMs, signal, affinityKey, model, preferredAccountUuid, creditScope, route) {
     if (signal?.aborted) return null;
+    // Large-conversation pin 'on': a big conversation whose home is merely at
+    // its cap waits (up to maxWaitMs) for that home instead of spilling.
+    const pin = pinWaitTarget(this, { exclude, affinityKey, model, preferredAccountUuid, creditScope });
+    if (pin) {
+      if (!this.isQueueFull()) {
+        return enqueuePinWaiter(this, pin, { exclude, timeoutMs, signal, affinityKey, model, creditScope, route });
+      }
+      notePinQueueFull(this, pin, affinityKey);
+    }
     const account = this._tryAcquire(
       exclude,
       affinityKey,
@@ -1086,6 +1040,7 @@ export class AccountManager {
     if (waiter.done) return false;
     waiter.done = true;
     clearTimeout(waiter.timer);
+    clearPinTimers(waiter);
     if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort);
     const i = this._waiters.indexOf(waiter);
     if (i >= 0) this._waiters.splice(i, 1);
@@ -1116,6 +1071,12 @@ export class AccountManager {
   _drainWaiters() {
     for (let i = 0; i < this._waiters.length;) {
       const waiter = this._waiters[i];
+      // A pin waiter only takes its home's slot (or falls back once the home
+      // can no longer serve it); it never takes another account's slot here.
+      if (waiter.pin) {
+        if (drainPinWaiter(this, waiter)) i++;
+        continue;
+      }
       const account = this._tryAcquire(
         waiter.exclude,
         waiter.affinityKey,

@@ -51,6 +51,10 @@ import {
 import { RecoveryLedger, rotateForHandle } from './recovery-ledger.js';
 import { classifyCreditRefusal, isApiKeyAccount, isMessageBasedCreditReason } from './api-credit.js';
 import { isRemoteAuthorized } from './proxy-auth.js';
+import { resolveLargeConversationPin } from './large-conversation-pin.js';
+
+// Kept importable from here (stage 1 callers/tests import it from server.js).
+export { resolveLargeConversationPin };
 
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -865,11 +869,13 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     return sessionAffinityKeys.keyFor(`${sessionId}\u0000${agent}\u0000${model}`);
   };
   const routeLog = config.routeLog !== false;
-  // Large-conversation pin, stage 1: shadow records only (no routing change).
-  // TEAMCLAUDE_PIN_LARGE=off|shadow overrides config `largeConversationPin`.
+  // Large-conversation pin: 'shadow' (default) records only, 'on' makes a big
+  // conversation wait for its capped home.
+  // TEAMCLAUDE_PIN_LARGE=off|shadow|on overrides config `largeConversationPin`.
   if (provider === 'anthropic') {
     accountManager.pinLarge = resolveLargeConversationPin(config.largeConversationPin, process.env.TEAMCLAUDE_PIN_LARGE, routeLog);
-    accountManager.onPinShadow = accountManager.pinLarge.mode === 'off' ? null : logPinShadow;
+    accountManager.onPinShadow = accountManager.pinLarge.mode === 'shadow' ? logPinShadow : null;
+    accountManager.onPin = accountManager.pinLarge.mode === 'on' ? logPin : null;
   }
   // After an upstream failure is passed through unreplayed, steer the client's
   // own retry to a different account for this long (0 disables). See
@@ -3171,20 +3177,10 @@ function logPinShadow(record) {
   console.log(`[TeamClaude] PinShadow s=${s} g=${g} home=#${record.home} acct=#${record.account} tok=${record.tokens} big=${record.big ? 1 : 0} wait=${wait}`);
 }
 
-/**
- * Effective large-conversation pin settings. Stage 1 only knows 'off' and
- * 'shadow'; 'on' is not implemented yet and degrades to 'shadow'. Without a
- * route log there is nowhere to write the records, so the shadow is off.
- */
-export function resolveLargeConversationPin(raw, envMode, routeLog = true) {
-  const cfg = raw && typeof raw === 'object' ? raw : {};
-  const minTokens = Number.isFinite(cfg.minTokens) && cfg.minTokens > 0 ? cfg.minTokens : 100_000;
-  const maxWaitMs = Number.isFinite(cfg.maxWaitMs) && cfg.maxWaitMs > 0 ? cfg.maxWaitMs : 60_000;
-  const requested = typeof envMode === 'string' && envMode.trim() ? envMode.trim().toLowerCase() : cfg.mode;
-  let mode = requested === 'off' ? 'off' : 'shadow';
-  if (requested === 'on') console.log('[TeamClaude] largeConversationPin "on" is not available yet — recording in shadow mode');
-  if (!routeLog) mode = 'off';
-  return { mode, minTokens, maxWaitMs };
+/** One line per finished large-conversation pin wait (mode 'on', see src/large-conversation-pin.js). */
+function logPin(record) {
+  const { s, g } = routeLabels(record.key);
+  console.log(`[TeamClaude] Pin s=${s} g=${g} home=#${record.home} tok=${record.tokens} wait=${record.waitedMs} result=${record.outcome}`);
 }
 
 async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir) {

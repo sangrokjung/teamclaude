@@ -6,6 +6,8 @@ import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 
 const HOUR = 3600_000;
+// 셸에 남은 스위치가 설정 기반 시나리오를 덮지 않게 한다(각 테스트가 필요하면 직접 설정·복원).
+delete process.env.TEAMCLAUDE_PIN_LARGE;
 
 function makeAccounts(n) {
   return Array.from({ length: n }, (_, i) => ({
@@ -317,4 +319,334 @@ test('server: TEAMCLAUDE_PIN_LARGE=off disables the shadow', () => {
   const am3 = new AccountManager(makeAccounts(1), 0.98, 0, 1);
   createProxyServer(am3, { proxy: { apiKey: 'x' }, activeWarmup: false, routeLog: false }).close();
   assert.equal(am3.pinLarge.mode, 'off', 'no route log, no shadow');
+});
+
+// ---- Stage 2: mode "on" (docs/specs/2026-12-11-large-conversation-pin-on.md) ----
+
+// cap 1 per account, mode on; returns { am, pins, shadows } (closed pin waits / shadow records).
+function fleetOn(n, pin = {}) {
+  const am = new AccountManager(makeAccounts(n), 0.98, 0, 1);
+  measureAll(am);
+  am.pinLarge = { mode: 'on', minTokens: 100_000, maxWaitMs: 60_000, ...pin };
+  const pins = [];
+  const shadows = [];
+  am.onPin = r => pins.push(r);
+  am.onPinShadow = r => shadows.push(r);
+  return { am, pins, shadows };
+}
+
+const PENDING = Symbol('pending');
+function settledWithin(promise, ms = 20) {
+  return Promise.race([promise, new Promise(r => setTimeout(() => r(PENDING), ms))]);
+}
+
+// Make account `idx` the key's home and fill its only slot.
+function capHome(am, key, idx = 0) {
+  const home = am.accounts[idx];
+  am._affinity.set(key, home);
+  home.inflight = home.maxConcurrent;
+  return home;
+}
+
+test('on: a big conversation waits for its capped home and takes it on release', async () => {
+  const { am, pins, shadows } = fleetOn(2);
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  const first = await acquire(am, key);
+  const waiting = acquire(am, key);
+  assert.equal(await settledWithin(waiting), PENDING, 'does not spill while the home is capped');
+  assert.equal(am.accounts[1].inflight, 0, 'the other account is untouched');
+  am.releaseAccount(first.account);
+  const got = await waiting;
+  assert.equal(got.account, first.account);
+  assert.equal(got.via, 'pinned');
+  assert.equal(pins.length, 1);
+  assert.equal(pins[0].outcome, 'home');
+  assert.equal(pins[0].home, first.account.index);
+  assert.equal(pins[0].tokens, 150_000);
+  assert.ok(Number.isFinite(pins[0].waitedMs) && pins[0].waitedMs >= 0);
+  assert.equal(shadows.length, 0, 'on mode makes no shadow records');
+  assert.equal(am._waiters.length, 0);
+});
+
+test('on: after maxWaitMs without a release it falls back to normal selection', async () => {
+  const { am, pins } = fleetOn(2, { maxWaitMs: 15 });
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  const home = capHome(am, key, 0);
+  const got = await acquire(am, key);
+  assert.equal(got.account, am.accounts[1]);
+  assert.equal(got.via, 'spill');
+  assert.equal(pins.length, 1);
+  assert.equal(pins[0].outcome, 'timeout');
+  assert.ok(pins[0].waitedMs >= 10);
+  assert.equal(home.inflight, 1);
+});
+
+test('on: a timeout with every account capped continues as a normal overflow wait', async () => {
+  const { am, pins } = fleetOn(2, { maxWaitMs: 15 });
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  capHome(am, key, 0);
+  const other = am.accounts[1];
+  other.inflight = other.maxConcurrent;
+  const waiting = acquire(am, key);
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(pins.length, 1);
+  assert.equal(pins[0].outcome, 'timeout');
+  assert.equal(am._waiters.length, 1, 'still queued as a normal waiter');
+  am.releaseAccount(other);
+  const got = await waiting;
+  assert.equal(got.account, other);
+  // With no overflow budget the fallback ends at once.
+  const key2 = {};
+  am.notePromptTokens(key2, 150_000);
+  capHome(am, key2, 0);
+  const none = await am.acquireAccountRouted(null, 0, null, key2, 'm', null, null);
+  assert.equal(none.account, null);
+  assert.equal(pins[1].outcome, 'timeout');
+});
+
+test('on: no wait for small, unknown, homeless, avoided, excluded, preferred or byok requests', async () => {
+  const cases = {
+    small: (am, key) => { am.notePromptTokens(key, 5_000); capHome(am, key); return acquire(am, key); },
+    unknown: (am, key) => { capHome(am, key); return acquire(am, key); },
+    'no home': (am, key) => { am.notePromptTokens(key, 150_000); am.accounts[0].inflight = 1; return acquire(am, key); },
+    avoided: (am, key) => {
+      am.notePromptTokens(key, 150_000);
+      const home = capHome(am, key);
+      const log = console.log; console.log = () => {};
+      try { am.noteUpstreamFailure(home, null, 60_000); } finally { console.log = log; }
+      return acquire(am, key);
+    },
+    excluded: (am, key) => {
+      am.notePromptTokens(key, 150_000);
+      const home = capHome(am, key);
+      return acquire(am, key, new Set([home]));
+    },
+    preferred: (am, key) => {
+      am.notePromptTokens(key, 150_000);
+      capHome(am, key);
+      am.accounts[1].accountUuid = 'fixture-preferred';
+      return am.acquireAccountRouted(null, 1000, null, key, 'm', 'fixture-preferred', null);
+    },
+    byok: (am, key) => {
+      am.notePromptTokens(key, 150_000);
+      capHome(am, key);
+      return am.acquireAccountRouted(null, 1000, null, key, 'm', null, Object.assign(new Set(), { byok: true }));
+    },
+  };
+  for (const [name, run] of Object.entries(cases)) {
+    const { am, pins } = fleetOn(2);
+    const key = {};
+    const got = await settledWithin(run(am, key));
+    assert.notEqual(got, PENDING, `${name}: must not wait`);
+    assert.equal(got.account, am.accounts[1], name);
+    assert.equal(pins.length, 0, name);
+  }
+});
+
+test('on: warm-up keeps affinity, and so the pin, off', async () => {
+  const am = new AccountManager(makeAccounts(3), 0.98, 0, 1);
+  const now = Date.now();
+  for (const i of [0, 1]) am.updateQuota(i, {
+    'anthropic-ratelimit-unified-5h-utilization': '0.1',
+    'anthropic-ratelimit-unified-5h-reset': String(Math.floor((now + HOUR) / 1000)),
+  });
+  am.pinLarge = { mode: 'on', minTokens: 100_000, maxWaitMs: 60_000 };
+  const pins = [];
+  am.onPin = r => pins.push(r);
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  capHome(am, key);
+  const got = await settledWithin(acquire(am, key));
+  assert.notEqual(got, PENDING, 'warm-up: must not wait');
+  assert.notEqual(got.account, am.accounts[0]);
+  assert.equal(pins.length, 0);
+});
+
+test('on: a home disabled, removed or out of quota mid-wait hands the request to normal selection', async () => {
+  const spoilers = {
+    disabled: am => am.setEnabled(am.accounts[0], false),
+    removed: am => am.removeAccount(0),
+    exhausted: am => am.updateQuota(0, {
+      'anthropic-ratelimit-unified-5h-utilization': '1',
+      'anthropic-ratelimit-unified-5h-reset': String(Math.floor((Date.now() + HOUR) / 1000)),
+    }),
+  };
+  for (const [name, spoil] of Object.entries(spoilers)) {
+    const { am, pins } = fleetOn(2);
+    am.usageLimitGrace = false;
+    const key = {};
+    am.notePromptTokens(key, 150_000);
+    const home = capHome(am, key, 0);
+    const other = am.accounts[1];
+    const waiting = acquire(am, key);
+    assert.equal(await settledWithin(waiting), PENDING, name);
+    spoil(am);
+    const got = await settledWithin(waiting, 1500);
+    assert.notEqual(got, PENDING, `${name}: converts without waiting for maxWaitMs`);
+    assert.equal(got.account, other, name);
+    assert.equal(pins.length, 1, name);
+    assert.equal(pins[0].outcome, 'unavailable', name);
+    assert.equal(pins[0].home, 0, `${name}: home number as of the wait start`);
+    assert.equal(home.inflight, 1, name);
+  }
+});
+
+test('on: a client abort mid-wait returns null without leaking a slot', async () => {
+  const { am, pins } = fleetOn(2);
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  const first = await acquire(am, key);
+  const ac = new AbortController();
+  const waiting = am.acquireAccountRouted(null, 1000, ac.signal, key, 'm', null, null);
+  assert.equal(await settledWithin(waiting), PENDING);
+  ac.abort();
+  const got = await waiting;
+  assert.equal(got.account, null);
+  assert.equal(pins.length, 1);
+  assert.equal(pins[0].outcome, 'aborted');
+  assert.equal(am._waiters.length, 0);
+  am.releaseAccount(first.account);
+  assert.deepEqual(am.accounts.map(a => a.inflight), [0, 0]);
+});
+
+test('on: a full overflow queue skips the wait and says so', async () => {
+  const { am, pins } = fleetOn(2);
+  am.maxQueueDepth = 0;
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  capHome(am, key, 0);
+  const got = await settledWithin(acquire(am, key));
+  assert.notEqual(got, PENDING);
+  assert.equal(got.account, am.accounts[1]);
+  assert.equal(got.via, 'spill');
+  assert.equal(pins.length, 1);
+  assert.equal(pins[0].outcome, 'queue-full');
+  assert.equal(pins[0].waitedMs, 0);
+});
+
+test('on: an earlier normal waiter keeps its FIFO claim on the home', async () => {
+  const { am, pins } = fleetOn(1);
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  const first = await acquire(am, key);
+  const normal = acquire(am, {}); // a different conversation, queued first
+  const pinned = acquire(am, key);
+  am.releaseAccount(first.account);
+  const n = await normal;
+  assert.equal(n.account, first.account);
+  assert.equal(await settledWithin(pinned), PENDING, 'the pin waiter is still waiting');
+  am.releaseAccount(n.account);
+  const p = await pinned;
+  assert.equal(p.via, 'pinned');
+  assert.equal(pins[0].outcome, 'home');
+});
+
+test('resolveLargeConversationPin accepts on and clamps maxWaitMs to 1 s .. 5 min', async () => {
+  const { resolveLargeConversationPin } = await import('../src/large-conversation-pin.js');
+  const { resolveLargeConversationPin: fromServer } = await import('../src/server.js');
+  assert.equal(fromServer, resolveLargeConversationPin, 'server.js re-exports the module function');
+  assert.equal(resolveLargeConversationPin({ mode: 'on' }).mode, 'on');
+  assert.equal(resolveLargeConversationPin({}, 'on').mode, 'on');
+  assert.equal(resolveLargeConversationPin({ mode: 'on' }, 'shadow').mode, 'shadow');
+  assert.equal(resolveLargeConversationPin({ mode: 'on' }, undefined, false).mode, 'off');
+  assert.equal(resolveLargeConversationPin({}).mode, 'shadow');
+  assert.equal(resolveLargeConversationPin({ maxWaitMs: 10 }).maxWaitMs, 1_000);
+  assert.equal(resolveLargeConversationPin({ maxWaitMs: 10_000_000 }).maxWaitMs, 300_000);
+  assert.equal(resolveLargeConversationPin({ maxWaitMs: 30_000 }).maxWaitMs, 30_000);
+  assert.equal(resolveLargeConversationPin({}).maxWaitMs, 60_000);
+});
+
+function sseWithPrompt(cacheRead) {
+  return [
+    'event: message_start',
+    `data: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 10, cache_creation_input_tokens: 1000, cache_read_input_tokens: cacheRead } } })}`,
+    '',
+    'event: message_stop',
+    'data: {"type":"message_stop"}',
+    '', '',
+  ].join('\n');
+}
+
+// Proxy over 2 accounts (cap 1), mode on: learn the size → hold the home → third call.
+async function serverOnScenario(cacheRead) {
+  const sse = sseWithPrompt(cacheRead);
+  let hold = null;
+  let seen = 0;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      seen++;
+      if (hold && req.headers['x-hold'] === '1') { hold.push(res); return; }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(sse);
+    });
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(2), 0.98, 0, 1);
+  measureAll(am);
+  const proxy = createProxyServer(am, {
+    proxy: { apiKey: `fixture-${randomUUID()}` }, upstream: `http://127.0.0.1:${upstreamPort}`, activeWarmup: false,
+    largeConversationPin: { mode: 'on' },
+  });
+  const port = await listen(proxy);
+  const sessionId = randomUUID();
+  const lines = [];
+  const orig = console.log;
+  console.log = (...args) => { lines.push(args.join(' ')); };
+  const call = (extra = {}) => fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-claude-code-session-id': sessionId, ...extra },
+    body: '{"model":"m","stream":true}',
+  }).then(r => r.arrayBuffer());
+  try {
+    await call();
+    hold = [];
+    const held = call({ 'x-hold': '1' });
+    while (hold.length === 0) await new Promise(r => setTimeout(r, 5));
+    const third = call();
+    const thirdWhileHeld = await settledWithin(third, 150);
+    const upstreamSeenWhileHeld = seen;
+    const res = hold[0];
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(sse);
+    await held;
+    await third;
+    return { lines, sessionId, thirdWhileHeld, upstreamSeenWhileHeld };
+  } finally {
+    console.log = orig;
+    upstream.close();
+    proxy.close();
+  }
+}
+
+test('server on: a big conversation waits for its home and is routed via=pinned', async () => {
+  const { lines, sessionId, thirdWhileHeld, upstreamSeenWhileHeld } = await serverOnScenario(149_000);
+  assert.equal(thirdWhileHeld, PENDING, 'the third call waits while the home is held');
+  assert.equal(upstreamSeenWhileHeld, 2, 'nothing went to the other account');
+  const pin = lines.filter(l => l.includes('[TeamClaude] Pin '));
+  assert.equal(pin.length, 1, lines.join('\n'));
+  assert.match(pin[0], /^\[TeamClaude\] Pin s=[0-9a-f]{8} g=main home=#\d tok=150010 wait=\d+ result=home$/);
+  const routes = lines.filter(l => l.includes('[TeamClaude] Route '));
+  assert.match(routes.at(-1), /via=pinned held=\d+$/);
+  assert.equal(lines.filter(l => l.includes('PinShadow')).length, 0);
+  for (const l of [...pin, ...routes]) assert.ok(!l.includes(sessionId), 'no raw session id');
+});
+
+test('server on: a small conversation still spills at once', async () => {
+  const { lines, thirdWhileHeld } = await serverOnScenario(5_000);
+  assert.notEqual(thirdWhileHeld, PENDING, 'a small conversation does not wait');
+  assert.equal(lines.filter(l => l.includes('[TeamClaude] Pin ')).length, 0);
+  const routes = lines.filter(l => l.includes('[TeamClaude] Route '));
+  assert.ok(routes.some(l => / via=spill /.test(l)), lines.join('\n'));
+});
+
+test('resolveLargeConversationPin: 설정 mode도 공백·대소문자를 정규화한다', async () => {
+  const { resolveLargeConversationPin } = await import('../src/large-conversation-pin.js');
+  assert.equal(resolveLargeConversationPin({ mode: ' ON ' }, undefined).mode, 'on');
+  assert.equal(resolveLargeConversationPin({ mode: 'Off' }, undefined).mode, 'off');
+  assert.equal(resolveLargeConversationPin({ mode: 'on' }, '  ').mode, 'on');
+  assert.equal(resolveLargeConversationPin({ mode: 'weird' }, undefined).mode, 'shadow');
 });
