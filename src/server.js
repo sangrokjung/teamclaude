@@ -874,7 +874,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // TEAMCLAUDE_PIN_LARGE=off|shadow|on overrides config `largeConversationPin`.
   if (provider === 'anthropic') {
     accountManager.pinLarge = resolveLargeConversationPin(config.largeConversationPin, process.env.TEAMCLAUDE_PIN_LARGE, routeLog);
-    accountManager.onPinShadow = accountManager.pinLarge.mode === 'off' ? null : logPinShadow;
+    accountManager.onPinShadow = accountManager.pinLarge.mode === 'shadow' ? logPinShadow : null;
     accountManager.onPin = accountManager.pinLarge.mode === 'on' ? logPin : null;
   }
   // After an upstream failure is passed through unreplayed, steer the client's

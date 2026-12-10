@@ -6,6 +6,8 @@ import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 
 const HOUR = 3600_000;
+// 셸에 남은 스위치가 설정 기반 시나리오를 덮지 않게 한다(각 테스트가 필요하면 직접 설정·복원).
+delete process.env.TEAMCLAUDE_PIN_LARGE;
 
 function makeAccounts(n) {
   return Array.from({ length: n }, (_, i) => ({
@@ -639,4 +641,12 @@ test('server on: a small conversation still spills at once', async () => {
   assert.equal(lines.filter(l => l.includes('[TeamClaude] Pin ')).length, 0);
   const routes = lines.filter(l => l.includes('[TeamClaude] Route '));
   assert.ok(routes.some(l => / via=spill /.test(l)), lines.join('\n'));
+});
+
+test('resolveLargeConversationPin: 설정 mode도 공백·대소문자를 정규화한다', async () => {
+  const { resolveLargeConversationPin } = await import('../src/large-conversation-pin.js');
+  assert.equal(resolveLargeConversationPin({ mode: ' ON ' }, undefined).mode, 'on');
+  assert.equal(resolveLargeConversationPin({ mode: 'Off' }, undefined).mode, 'off');
+  assert.equal(resolveLargeConversationPin({ mode: 'on' }, '  ').mode, 'on');
+  assert.equal(resolveLargeConversationPin({ mode: 'weird' }, undefined).mode, 'shadow');
 });

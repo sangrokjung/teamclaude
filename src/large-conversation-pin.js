@@ -38,7 +38,8 @@ export function resolveLargeConversationPin(raw, envMode, routeLog = true) {
   const maxWaitMs = Number.isFinite(cfg.maxWaitMs) && cfg.maxWaitMs > 0
     ? Math.min(MAX_MAX_WAIT_MS, Math.max(MIN_MAX_WAIT_MS, cfg.maxWaitMs))
     : DEFAULT_MAX_WAIT_MS;
-  const requested = typeof envMode === 'string' && envMode.trim() ? envMode.trim().toLowerCase() : cfg.mode;
+  const norm = v => (typeof v === 'string' && v.trim() ? v.trim().toLowerCase() : null);
+  const requested = norm(envMode) ?? norm(cfg.mode);
   let mode = requested === 'off' || requested === 'on' ? requested : 'shadow';
   if (!routeLog) mode = 'off';
   return { mode, minTokens, maxWaitMs };
@@ -155,9 +156,10 @@ export function pinWaitTarget(am, { exclude, affinityKey, model, preferredAccoun
   const affOk = isObjectKey(affinityKey);
   if (!am._affinityApplies(affOk, model, creditScope)) return null;
   const home = am._affinity.get(affinityKey);
-  if (!home || am._hasCapacity(home) || !homeCanServe(am, home, model, exclude, creditScope)) return null;
+  if (!home) return null;
   const tokens = am._promptTokens.get(affinityKey);
   if (!(tokens >= am.pinLarge.minTokens)) return null;
+  if (am._hasCapacity(home) || !homeCanServe(am, home, model, exclude, creditScope)) return null;
   return { home, tokens };
 }
 
@@ -232,6 +234,8 @@ export function enqueuePinWaiter(am, target, { exclude, timeoutMs, signal, affin
 function fallBack(am, waiter, outcome) {
   if (waiter.done || !waiter.pin) return !waiter.done;
   closePin(am, waiter, outcome);
+  // A custom onPin may settle the waiter synchronously (e.g. an abort).
+  if (waiter.done) return false;
   const account = am._tryAcquire(waiter.exclude, waiter.affinityKey, waiter.model, null, waiter.creditScope);
   if (account) {
     if (!am._settleWaiter(waiter, account)) account.inflight--;
@@ -258,8 +262,9 @@ export function drainPinWaiter(am, waiter) {
   }
   if (!am._hasCapacity(home)) return true;
   home.inflight++;
-  am._setVia('pinned');
   closePin(am, waiter, 'home');
+  // After the pin line: _settleWaiter reads _lastVia, and onPin must not overwrite it.
+  am._setVia('pinned');
   if (!am._settleWaiter(waiter, home)) home.inflight--;
   return false;
 }
