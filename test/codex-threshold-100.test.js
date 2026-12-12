@@ -61,6 +61,14 @@ test('threshold 1.0 skips a Codex account that reports 100% usage', () => {
   assert.equal(manager.getActiveAccount()?.name, 'b');
 });
 
+test('threshold 1.0 treats a reached-type header as exhaustion even below 100%', () => {
+  const manager = measuredManager(99);
+  manager.updateQuota(0, { ...usageHeaders(99), 'x-codex-rate-limit-reached-type': 'rate_limit_reached' });
+  assert.equal(manager.isExhausted(0), true);
+  manager.updateQuota(0, usageHeaders(99));
+  assert.equal(manager.isExhausted(0), false, 'a 99% response without the header is not exhaustion');
+});
+
 test('threshold 1.0 reports the configured value in status', () => {
   assert.equal(measuredManager(50).getStatus().switchThreshold, FULL);
 });
@@ -73,7 +81,8 @@ test('threshold 1.0 fails a 99% Codex account over immediately on a limit-reache
       res.writeHead(429, {
         'content-type': 'application/json',
         'retry-after': '60',
-        ...usageHeaders(100),
+        // 99%로 보고해 한도 도달 헤더만이 소진 판정의 근거가 되게 한다.
+        ...usageHeaders(99),
         'x-codex-rate-limit-reached-type': 'rate_limit_reached',
       });
       res.end(JSON.stringify({ error: { message: 'usage limit reached' } }));
@@ -105,6 +114,7 @@ test('threshold 1.0 fails a 99% Codex account over immediately on a limit-reache
     assert.equal(response.status, 200);
     assert.equal(body.id, 'response-b');
     assert.deepEqual(routed, ['Bearer access-a', 'Bearer access-b']);
+    assert.equal(manager.accounts[0].quota.unified5h, 0.99);
     assert.equal(manager.isExhausted(0), true);
     assert.ok(manager.accounts[0].rateLimitedUntil > Date.now(), 'exhausted account must be throttled');
   } finally {
