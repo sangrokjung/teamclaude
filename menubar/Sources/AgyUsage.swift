@@ -7,6 +7,8 @@ let agyUsageFetchInterval: TimeInterval = 60
 // 호출은 보통 5~7초. 호스트가 포화되면 더 걸리므로 폴링 주기보다 짧게, 넉넉히 잡는다.
 let agyFetchTimeout: TimeInterval = 40
 let agyKillGrace: TimeInterval = 3
+/// 로그인 안내를 찾을 때 보는 출력 앞부분의 크기.
+let agyLoginScanLimit = 16 * 1024
 
 struct AgyQuotaBucket: Equatable {
     var remaining: Double
@@ -30,6 +32,89 @@ enum AgyFetchOutcome: Equatable {
     case missing
     case ready([AgyQuotaGroup])
     case failed
+    /// agy가 로그인 화면을 요청했다(토큰이 없거나, 네트워크가 끊겨 토큰 확인에 실패했다).
+    /// 사람이 `agy login`을 하거나 네트워크가 돌아올 때까지 다시 불러도 같은 결과라서 폴링을 늦춘다.
+    case authRequired
+}
+
+// MARK: 무인 호출이 브라우저를 열지 못하게 한다
+//
+// agy 인쇄 모드는 조용한 인증에 실패하면 `open <구글 로그인 주소>`로 브라우저 탭을 열고 60초를 기다린다
+// (2026-12-14 실측, agy 1.5.30). 60초 폴링이 그 상태에 들어가면 호출마다 탭이 하나씩 쌓인다.
+// 2026-12-12 밤 사무실 인터넷이 끊긴 한 시간 남짓 동안 머신마다 40~60개가 열렸다.
+// 막는 장치는 셋이다.
+//  1. 자식 환경에 SSH 표지를 넣는다. agy는 SSH 세션이면 주소만 출력하고 브라우저를 열지 않는다.
+//  2. PATH 맨 앞에 아무 일도 하지 않는 `open`을 둔다(1이 통하지 않는 판본 대비. agy는 PATH로 open을 찾는다).
+//  3. 로그인 안내가 출력되면 자식을 바로 끝내고 `.authRequired`로 알린다. 호출부는 다음 확인을 늦춘다.
+
+/// agy가 헤드리스로 판단하는 SSH_CONNECTION 값. 실제 접속 정보가 아니라 표지다.
+let agyHeadlessMarker = "127.0.0.1 1 127.0.0.1 22"
+
+/// 로그인 요청으로 보는 출력 조각(agy 1.5.30의 stderr 안내와 stdout JSON 오류).
+let agyLoginPromptMarkers = [
+    "Authentication required",
+    "Waiting for authentication",
+    "authentication failed or timed out",
+    "accounts.google.com/o/oauth2",
+]
+
+func agyOutputAsksForLogin(_ text: String) -> Bool {
+    agyLoginPromptMarkers.contains { text.contains($0) }
+}
+
+/// 자식 프로세스 환경. base는 그대로 두고 SSH 표지와 가짜 open 경로만 더한다.
+func agyChildEnvironment(base: [String: String], shimDirectory: String?) -> [String: String] {
+    var environment = base
+    if (environment["SSH_CONNECTION"] ?? "").isEmpty {
+        environment["SSH_CONNECTION"] = agyHeadlessMarker
+    }
+    if let shimDirectory, !shimDirectory.isEmpty {
+        let path = environment["PATH"].flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        environment["PATH"] = "\(shimDirectory):\(path)"
+    }
+    return environment
+}
+
+/// 아무 일도 하지 않는 `open`을 그 폴더에 둔다. 만들지 못하면 nil(1·3번 장치만으로 돈다).
+func agyPrepareOpenShim(at directory: URL) -> String? {
+    let script = "#!/bin/sh\n# cc-menubar: agy 사용량 조회가 브라우저를 열지 못하게 하는 빈 open.\nexit 0\n"
+    let file = directory.appendingPathComponent("open")
+    do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if (try? String(contentsOf: file, encoding: .utf8)) != script {
+            try script.write(to: file, atomically: true, encoding: .utf8)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+    } catch {
+        return nil
+    }
+    return FileManager.default.isExecutableFile(atPath: file.path) ? directory.path : nil
+}
+
+/// 작업 폴더(cc-menubar-agy)는 비워 둬야 하므로 옆 폴더에 둔다.
+func agyOpenShimDirectoryURL() -> URL {
+    URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent(".claude/cache/cc-menubar-agy-bin", isDirectory: true)
+}
+
+/// 로그인 요청이 이어질 때 다음 확인까지의 간격(2분 → 10분 → 30분 → 1시간, 그 뒤로는 1시간).
+/// 인터넷이 끊겨도 같은 요청이 나오므로 상한을 길게 잡으면 복구 뒤에도 '로그인 필요'가 오래 남는다.
+/// 위 1·2번 장치가 모두 통하지 않는 판본이 나와도 탭은 1분에 하나가 아니라 한 시간에 하나다.
+func agyAuthRetryDelay(consecutive: Int) -> TimeInterval {
+    let steps: [TimeInterval] = [120, 600, 1800, 3600]
+    return steps[min(max(consecutive, 1), steps.count) - 1]
+}
+
+/// '로그인 필요'로 알릴 만큼 이어졌는가. 한 번은 인터넷이 잠깐 끊긴 것일 수 있어 마지막 값을 그대로 두고,
+/// 2분 뒤에도 같으면 그때부터 알린다.
+func agyAuthShowsLogin(consecutive: Int) -> Bool {
+    consecutive >= 2
+}
+
+/// 로그인 요청 뒤의 대기 중인가. 사람이 직접 새로 고침(force)하면 기다리지 않는다.
+func agyFetchBlocked(now: Date, blockedUntil: Date?, force: Bool) -> Bool {
+    guard !force, let blockedUntil else { return false }
+    return now < blockedUntil
 }
 
 func agySpec(home: String = NSHomeDirectory()) -> ToolSpec {
@@ -192,10 +277,21 @@ func fetchAgyUsage(completion: @escaping (AgyFetchOutcome) -> Void) {
             completion(.failed)
             return
         }
+        runAgyUsageProbe(executable: executable, workspace: workspace,
+                         shimDirectory: agyPrepareOpenShim(at: agyOpenShimDirectoryURL()),
+                         timeout: agyFetchTimeout, completion: completion)
+    }
+}
+
+/// agy를 한 번 띄워 `/usage`를 읽는다. 실행 파일·작업 폴더·시간 제한을 받아 테스트가 가짜 agy로 같은 경로를 돈다.
+func runAgyUsageProbe(executable: URL, workspace: URL, shimDirectory: String?, timeout: TimeInterval,
+                      completion: @escaping (AgyFetchOutcome) -> Void) {
+    DispatchQueue.global(qos: .utility).async {
         let process = Process()
         process.executableURL = executable
         process.arguments = ["-p", "/usage", "--output-format", "json"]
         process.currentDirectoryURL = workspace
+        process.environment = agyChildEnvironment(base: ProcessInfo.processInfo.environment, shimDirectory: shimDirectory)
         let output = Pipe()
         let errorPipe = Pipe()
         process.standardOutput = output
@@ -219,6 +315,8 @@ func fetchAgyUsage(completion: @escaping (AgyFetchOutcome) -> Void) {
         // 어느 쪽에 떨어질지 정해져 있지 않아 모아 둔 바이트가 뒤섞인다.
         let stateLock = NSLock()
         var collected = Data()
+        var errorText = Data()
+        var loginPrompted = false
         var sawEOF = false
         var exitStatus: Int32?
         func stopReading() {
@@ -231,13 +329,25 @@ func fetchAgyUsage(completion: @escaping (AgyFetchOutcome) -> Void) {
             let ready = sawEOF && exitStatus != nil
             let status = exitStatus ?? -1
             let data = collected
+            let prompted = loginPrompted
             stateLock.unlock()
             guard ready else { return }
-            guard status == 0, let groups = agyQuotaGroups(from: data) else {
-                finish(.failed)
+            if status == 0, let groups = agyQuotaGroups(from: data) {
+                finish(.ready(groups))
                 return
             }
-            finish(.ready(groups))
+            // 로그인 안내를 stderr로 봤거나, 로그인 실패를 stdout JSON으로만 알리고 끝난 경우.
+            let asksLogin = prompted || agyOutputAsksForLogin(String(decoding: data.prefix(agyLoginScanLimit), as: UTF8.self))
+            finish(asksLogin ? .authRequired : .failed)
+        }
+        // 로그인 안내가 나오면 60초를 기다리지 않고 바로 끝낸다(SIGTERM을 무시하는 상태가 있어 유예 뒤 SIGKILL).
+        func stopForLoginPrompt() {
+            let pid = process.processIdentifier
+            guard pid > 0, process.isRunning else { return }
+            kill(pid, SIGTERM)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + agyKillGrace) {
+                if process.isRunning { kill(pid, SIGKILL) }
+            }
         }
 
         output.fileHandleForReading.readabilityHandler = { handle in
@@ -255,7 +365,22 @@ func fetchAgyUsage(completion: @escaping (AgyFetchOutcome) -> Void) {
             stateLock.unlock()
         }
         errorPipe.fileHandleForReading.readabilityHandler = { handle in
-            if handle.availableData.isEmpty { handle.readabilityHandler = nil }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            stateLock.lock()
+            // 안내문은 앞부분에 나온다. 원문은 계정 주소가 섞일 수 있어 로그에 남기지 않고 판정에만 쓴다.
+            if errorText.count < agyLoginScanLimit { errorText.append(chunk.prefix(agyLoginScanLimit - errorText.count)) }
+            let firstSight = !loginPrompted && agyOutputAsksForLogin(String(decoding: errorText, as: UTF8.self))
+            if firstSight { loginPrompted = true }
+            stateLock.unlock()
+            if firstSight {
+                stopForLoginPrompt()
+                // 자식이 띄운 보조 프로세스가 파이프를 쥐고 있으면 EOF가 늦게 온다. 판정은 이미 났으므로 바로 알린다.
+                finish(.authRequired)
+            }
         }
 
         process.terminationHandler = { finishedProcess in
@@ -275,7 +400,7 @@ func fetchAgyUsage(completion: @escaping (AgyFetchOutcome) -> Void) {
 
         // 워치독: SIGTERM으로 죽지 않는 상태가 실재하므로 유예 뒤 SIGKILL까지 간다.
         let pid = process.processIdentifier
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + agyFetchTimeout) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
             guard process.isRunning else { return }
             kill(pid, SIGTERM)
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + agyKillGrace) {
@@ -283,9 +408,12 @@ func fetchAgyUsage(completion: @escaping (AgyFetchOutcome) -> Void) {
             }
         }
         // 마지막 안전망: 무슨 일이 있어도 이 시각까지는 완료가 돌아간다.
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + agyFetchTimeout + agyKillGrace + 2) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout + agyKillGrace + 2) {
             stopReading()
-            finish(.failed)
+            stateLock.lock()
+            let prompted = loginPrompted
+            stateLock.unlock()
+            finish(prompted ? .authRequired : .failed)
         }
     }
 }

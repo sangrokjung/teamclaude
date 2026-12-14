@@ -230,6 +230,10 @@ func cliAgyStatus(outcome: AgyFetchOutcome, activity: CliActivity, lastOkAt: Dat
         return CliAgyStatus(installed: true, auth: .error, groups: [], lastUsed: activity.lastUsed,
                             conversationsToday: activity.todayCount, conversationsTodayPartial: activity.partial,
                             lastOkAt: lastOkAt, fetchFailed: true)
+    case .authRequired:
+        return CliAgyStatus(installed: true, auth: .login, groups: [], lastUsed: activity.lastUsed,
+                            conversationsToday: activity.todayCount, conversationsTodayPartial: activity.partial,
+                            lastOkAt: lastOkAt, fetchFailed: true)
     case .ready(let groups):
         let mapped = agyVisibleGroups(groups).map { group in
             CliAgyGroupStatus(name: group.name,

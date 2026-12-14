@@ -841,6 +841,7 @@ enum L10n {
     static var grokNeedsCheck: String { t("Grok 확인 필요", "Grok needs check") }
     static var agyNoGeminiLane: String { t("agy Gemini 레인 없음", "agy has no Gemini lane") }
     static var agyNeedsCheck: String { t("agy 확인 필요", "agy needs check") }
+    static var agyNeedsLogin: String { t("agy 로그인 필요", "agy needs login") }
     static var refreshingToday: String { t("오늘 사용량 갱신 중", "Refreshing today") }
     static var refreshingAll: String { t("전체 사용량 갱신 중", "Refreshing all usage") }
     static var refreshingStatus: String { t("상태 갱신 중", "Refreshing status") }
