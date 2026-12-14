@@ -45,6 +45,8 @@ SKIP_TESTS+=(MenubarRoutabilityTests.swift)
 SKIP_TESTS+=(StatusConsumerMapTests.swift)
 # AgyEmptyLaneStaleTests는 main.swift의 AppDelegate(실제 agy 로더·감시기)를 쓴다. test_agy_empty_lane_stale.py가 선언부와 함께 컴파일해 돌린다.
 SKIP_TESTS+=(AgyEmptyLaneStaleTests.swift)
+# AgyAuthBackoffTests도 AppDelegate의 실제 agy 로더(로그인 요청 대기·새로 고침)를 쓴다. test_agy_auth_backoff.py가 같은 방식으로 돌린다.
+SKIP_TESTS+=(AgyAuthBackoffTests.swift)
 # 실제 외부 표면(브라우저 탭·브라우저 도구 바이너리·메일함 dry-run)을 건드리는 테스트.
 # 게이트는 트리만의 함수여야 하므로 CC_MENUBAR_LIVE_SURFACES=1일 때만 돌리고, 아니면 env-skip으로 표시한다.
 LIVE_SURFACE_TESTS=(test_live_subscription_surface.py)

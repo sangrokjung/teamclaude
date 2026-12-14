@@ -15,6 +15,9 @@ struct AgyAuthGuardTests {
         testProbeStopsOnLoginPrompt()
         testProbeStillReadsUsage()
         testProbePlainFailureStaysFailed()
+        testProbeKillsChildThatIgnoresSigterm()
+        testOpenShimFailureStillGuards()
+        testPromptBeyondScanLimitIsAPlainFailure()
         testTrackerAndStatusShowLogin()
         print("agy auth guard test passed")
     }
@@ -68,6 +71,13 @@ struct AgyAuthGuardTests {
 
     // MARK: 가짜 agy로 실제 실행 경로를 본다
 
+    /// 자식이 봐야 하는 SSH_CONNECTION. 이 테스트 자체가 ssh 세션(워커) 안에서 돌면 실제 값이 그대로 가고,
+    /// 아니면 표지가 들어간다. 어느 쪽이든 비어 있지 않아야 agy가 브라우저를 열지 않는다.
+    static func expectedChildSSH() -> String {
+        let own = ProcessInfo.processInfo.environment["SSH_CONNECTION"] ?? ""
+        return own.isEmpty ? agyHeadlessMarker : own
+    }
+
     static func makeSandbox(_ name: String, script: String) -> (root: URL, executable: URL, workspace: URL, shim: URL) {
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("agy-auth-guard-\(name)-\(UUID().uuidString)", isDirectory: true)
@@ -113,7 +123,7 @@ struct AgyAuthGuardTests {
         precondition(run.seconds < 20, "the probe stops at the prompt instead of waiting out the timeout (took \(run.seconds)s)")
 
         let observed = (try? String(contentsOf: box.workspace.appendingPathComponent("obs.txt"), encoding: .utf8)) ?? ""
-        precondition(observed.contains("ssh=\(agyHeadlessMarker)"), "the child saw the headless marker: \(observed)")
+        precondition(observed.contains("ssh=\(expectedChildSSH())"), "the child saw the headless marker: \(observed)")
         precondition(observed.contains("open=\(box.shim.path)/open"), "open resolves to the no-op shim, not /usr/bin/open: \(observed)")
 
         // 로그인을 기다리던 자식은 남지 않는다.
@@ -164,6 +174,88 @@ struct AgyAuthGuardTests {
         defer { try? FileManager.default.removeItem(at: quiet.root) }
         let quietRun = runProbe(executable: quiet.executable, workspace: quiet.workspace, shim: quiet.shim, timeout: 30)
         precondition(quietRun.outcome == .authRequired, "an auth error on stdout counts too, got \(String(describing: quietRun.outcome))")
+    }
+
+    static func pidAlive(_ pid: Int32, within seconds: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if kill(pid, 0) != 0 { return false }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return kill(pid, 0) == 0
+    }
+
+    static func testProbeKillsChildThatIgnoresSigterm() {
+        // 로그인 대기 중인 agy는 SIGTERM을 무시하는 상태가 있다. 유예 뒤 SIGKILL까지 가야 프로세스가 남지 않는다.
+        let script = """
+        #!/bin/sh
+        trap '' TERM
+        echo "$$" > pid.txt
+        echo "Waiting for authentication (timeout 60s)..." >&2
+        exec sleep 60
+        """
+        let box = makeSandbox("stubborn", script: script)
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let run = runProbe(executable: box.executable, workspace: box.workspace, shim: box.shim, timeout: 30)
+        precondition(run.outcome == .authRequired, "got \(String(describing: run.outcome))")
+        precondition(run.seconds < agyKillGrace, "the result does not wait for the kill (took \(run.seconds)s)")
+        let pid = Int32(((try? String(contentsOf: box.workspace.appendingPathComponent("pid.txt"), encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        precondition(pid > 0, "the fake recorded its pid")
+        precondition(!pidAlive(pid, within: agyKillGrace + 5), "a child that ignores SIGTERM is killed after the grace period")
+    }
+
+    static func testOpenShimFailureStillGuards() {
+        // 빈 open을 만들 수 없는 자리(부모가 폴더가 아니라 파일)면 nil이고, 프로브는 SSH 표지와 안내문 감지만으로 돈다.
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("agy-auth-guard-noshim-\(UUID().uuidString)", isDirectory: true)
+        try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blocker = root.appendingPathComponent("not-a-directory")
+        try! "x".write(to: blocker, atomically: true, encoding: .utf8)
+        precondition(agyPrepareOpenShim(at: blocker.appendingPathComponent("bin", isDirectory: true)) == nil,
+                     "a shim that cannot be written is reported as missing")
+
+        let script = """
+        #!/bin/sh
+        echo "ssh=${SSH_CONNECTION:-unset}" > obs.txt
+        echo "Authentication required. Please visit the URL to log in:" >&2
+        exec sleep 60
+        """
+        let box = makeSandbox("noshim", script: script)
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let done = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var outcome: AgyFetchOutcome?
+        runAgyUsageProbe(executable: box.executable, workspace: box.workspace, shimDirectory: nil, timeout: 30) { result in
+            lock.lock(); outcome = result; lock.unlock()
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 20)
+        lock.lock(); let got = outcome; lock.unlock()
+        precondition(got == .authRequired, "without the shim the prompt is still caught, got \(String(describing: got))")
+        let observed = (try? String(contentsOf: box.workspace.appendingPathComponent("obs.txt"), encoding: .utf8)) ?? ""
+        precondition(observed.contains("ssh=\(expectedChildSSH())"), "the headless marker does not depend on the shim: \(observed)")
+    }
+
+    static func testPromptBeyondScanLimitIsAPlainFailure() {
+        // 안내문 판정은 stderr 앞 16KiB만 본다(무한정 모으지 않는다). 그 뒤에 나온 안내문은 로그인 요청으로 세지 않고
+        // 시간 제한으로 끝나 평범한 실패가 된다. 이때도 SSH 표지와 빈 open은 그대로라 탭은 열리지 않는다.
+        let script = """
+        #!/bin/sh
+        i=0
+        while [ $i -lt 300 ]; do
+          echo "noise line that says nothing about signing in, padded to be reasonably long 0123456789" >&2
+          i=$((i+1))
+        done
+        echo "Waiting for authentication (timeout 60s)..." >&2
+        exec sleep 60
+        """
+        let box = makeSandbox("late", script: script)
+        defer { try? FileManager.default.removeItem(at: box.root) }
+        let run = runProbe(executable: box.executable, workspace: box.workspace, shim: box.shim, timeout: 2)
+        precondition(run.outcome == .failed, "a prompt past the scan limit is a plain failure, got \(String(describing: run.outcome))")
+        precondition(run.seconds >= 2 && run.seconds < 2 + agyKillGrace + 4, "it ends at the watchdog (took \(run.seconds)s)")
     }
 
     static func testTrackerAndStatusShowLogin() {

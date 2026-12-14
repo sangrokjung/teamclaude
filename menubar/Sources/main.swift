@@ -5129,10 +5129,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var grokTimer: Timer?
     var currentAgyCard = AgyCardModel(message: L10n.agyChecking, groups: [])
     private var isFetchingAgy = false
-    private var lastAgyFetchedAt: Date?
+    var lastAgyFetchedAt: Date?
     /// agy가 로그인 화면을 요청한 뒤 다음 확인까지의 대기(AgyUsage.swift 「무인 호출이 브라우저를 열지 못하게 한다」).
-    private var agyAuthBlockedUntil: Date?
-    private var agyAuthStreak = 0
+    private(set) var agyAuthBlockedUntil: Date?
+    private(set) var agyAuthStreak = 0
     private var agyHasValue = false
     var agyTimer: Timer?
     /// CLI 탭 머신 표의 이 맥 줄(CliLocalTracker.swift). 결과를 넘기기만 하고 판정은 그 타입이 한다.
@@ -5930,6 +5930,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             loadUsageInBackground()
         }
+        refreshAgyOnUserRequest()
+    }
+
+    /// 사람이 누른 새로 고침의 agy 몫. 로그인 대기는 무인 폴링만 늦추는 장치라서, 대기 중이면 기다리지 않고 바로 다시 확인한다
+    /// (인터넷이 돌아왔거나 방금 로그인했는데 최대 한 시간 동안 '로그인 필요'가 남지 않게). 대기 중이 아니면 60초 폴링에 맡긴다.
+    func refreshAgyOnUserRequest() {
+        if agyAuthBlockedUntil != nil { loadAgyUsageInBackground(force: true) }
     }
 
     private var pendingDashboardRefresh: DispatchWorkItem?
