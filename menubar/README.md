@@ -127,6 +127,15 @@ Problem (not installed, login needed, collect failed, a machine's snapshot older
   `~/.grok/sessions/` and `~/.gemini/antigravity-cli/conversations/` (`.db-shm` files are ignored because every agy run,
   including the menu bar's own `/usage` call, touches all of them). A scan stops after 20,000 entries; a capped count is
   shown as a lower bound such as "40+".
+- The menu bar's own agy `/usage` call never opens a browser. When agy cannot authenticate silently (no token, or the
+  network is down so the token cannot be checked) its print mode runs `open <Google sign-in URL>` and waits 60 seconds,
+  so a 60-second poll opened one tab per call (2026-12-12: 40 to 60 tabs per Mac during a one-hour outage). The call now
+  runs with an `SSH_CONNECTION` marker (agy then only prints the URL), with a no-op `open` first on `PATH`
+  (`~/.claude/cache/cc-menubar-agy-bin/open`), and is stopped as soon as the sign-in notice appears. The first
+  notice keeps the last value and is checked again after 2 minutes (it may be a network blip); if it repeats, the agy
+  card and the table show "login needed" and the next checks wait 10 minutes, 30 minutes, then one hour at most
+  (`AGY-AUTH:` lines in `cc-menubar.log`). The refresh button checks at once. Sign in with `agy` in a terminal if the
+  state stays after the network is back.
 - On the hub, `python3 scripts/fleet-cli-collect.py --manifest <manifest.json> --once` reads every node's snapshot over
   `ssh -o BatchMode=yes` (8 at a time, 20 s per host, at most 256 KiB each) and writes `~/.claude/cache/fleet-cli.json` (a host with a wrongly typed field or more than 32 agy lanes is `parse`; a total over
   2 MiB is not written, and the menu bar refuses a file over 2 MiB):

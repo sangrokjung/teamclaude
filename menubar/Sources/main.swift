@@ -5129,7 +5129,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var grokTimer: Timer?
     var currentAgyCard = AgyCardModel(message: L10n.agyChecking, groups: [])
     private var isFetchingAgy = false
-    private var lastAgyFetchedAt: Date?
+    var lastAgyFetchedAt: Date?
+    /// agy가 로그인 화면을 요청한 뒤 다음 확인까지의 대기(AgyUsage.swift 「무인 호출이 브라우저를 열지 못하게 한다」).
+    private(set) var agyAuthBlockedUntil: Date?
+    private(set) var agyAuthStreak = 0
     private var agyHasValue = false
     var agyTimer: Timer?
     /// CLI 탭 머신 표의 이 맥 줄(CliLocalTracker.swift). 결과를 넘기기만 하고 판정은 그 타입이 한다.
@@ -5927,6 +5930,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             loadUsageInBackground()
         }
+        refreshAgyOnUserRequest()
+    }
+
+    /// 사람이 누른 새로 고침의 agy 몫. 로그인 대기는 무인 폴링만 늦추는 장치라서, 대기 중이면 기다리지 않고 바로 다시 확인한다
+    /// (인터넷이 돌아왔거나 방금 로그인했는데 최대 한 시간 동안 '로그인 필요'가 남지 않게). 대기 중이 아니면 60초 폴링에 맡긴다.
+    func refreshAgyOnUserRequest() {
+        if agyAuthBlockedUntil != nil { loadAgyUsageInBackground(force: true) }
     }
 
     private var pendingDashboardRefresh: DispatchWorkItem?
@@ -6071,6 +6081,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func loadAgyUsageInBackground(force: Bool = false) {
         guard !isFetchingAgy else { return }
         if !force, let last = lastAgyFetchedAt, Date().timeIntervalSince(last) < agyUsageFetchInterval { return }
+        if agyFetchBlocked(now: Date(), blockedUntil: agyAuthBlockedUntil, force: force) { return }
         isFetchingAgy = true
         // 호출이 끝난 시각에 찍으면 소요 시간만큼 다음 주기가 밀려 실효 간격이 두 배가 된다.
         lastAgyFetchedAt = Date()
@@ -6078,8 +6089,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isFetchingAgy = false
-                self.cliTracker.recordAgy(outcome, now: Date())
-                switch outcome {
+                var shown = outcome
+                if outcome == .authRequired {
+                    // 폴링을 늦춘다. 60초마다 다시 부르면 호출마다 로그인 화면을 요청한다.
+                    self.agyAuthStreak += 1
+                    let delay = agyAuthRetryDelay(consecutive: self.agyAuthStreak)
+                    self.agyAuthBlockedUntil = Date().addingTimeInterval(delay)
+                    print("AGY-AUTH: 로그인 요청 \(self.agyAuthStreak)회째, 다음 확인 \(Int(delay / 60))분 뒤(브라우저는 열지 않는다)")
+                    // 첫 번째는 일시 실패로 다룬다(마지막 값 유지). 이어지면 '로그인 필요'로 알린다.
+                    if !agyAuthShowsLogin(consecutive: self.agyAuthStreak) { shown = .failed }
+                }
+                self.cliTracker.recordAgy(shown, now: Date())
+                switch shown {
                 case .missing:
                     self.agyHasValue = false
                     self.currentAgyCard = agyCardModel(for: agyToolNotice())
@@ -6088,6 +6109,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // 조회 성공이다. Gemini 레인이 없어도 "확인한 빈 상태"라 감시기의 성공 시각을 갱신한다
                     // (빈 상태에 "N분째 갱신 없음"이 붙지 않게, CliLocalTracker와 같은 규칙).
                     self.agyLastSuccessAt = Date()
+                    self.agyAuthStreak = 0
+                    self.agyAuthBlockedUntil = nil
                     self.agyHasValue = !lanes.isEmpty
                     self.currentAgyCard = lanes.isEmpty
                         ? AgyCardModel(message: L10n.agyNoGeminiLane, groups: [])
@@ -6096,6 +6119,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if !self.agyHasValue {
                         self.currentAgyCard = AgyCardModel(message: L10n.agyNeedsCheck, groups: [])
                     }
+                case .authRequired:
+                    self.agyHasValue = false
+                    self.currentAgyCard = AgyCardModel(message: L10n.agyNeedsLogin, groups: [])
                 }
                 print("AGY: \(agyLogLine(self.currentAgyCard))")
                 fflush(stdout)

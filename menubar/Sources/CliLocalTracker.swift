@@ -59,6 +59,10 @@ struct CliLocalTracker {
             agyFetchFailed = true
             if case .ready? = agyOutcome { return } // 앞선 값을 지킨다
             agyOutcome = outcome
+        case .authRequired:
+            // 로그인이 필요하면 앞선 값을 지키지 않는다. 낡은 숫자보다 "로그인 필요"가 맞는 표시다.
+            agyFetchFailed = true
+            agyOutcome = outcome
         }
     }
 
