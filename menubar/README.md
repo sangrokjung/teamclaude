@@ -253,6 +253,8 @@ The machines line under the TeamClaude header reads `~/.claude/cache/fleet-usage
 If ccusage is installed but a run fails (exit code, timeout, unreadable output), the Usage card shows "Usage Needs check"
 with the cause instead of "No data". When earlier values exist they stay on screen, and the Usage card and its header get
 a "refresh failed (cause) · previous values" note.
+The Usage card runs `ccusage daily` once every 15 minutes; this week (Monday start), this month, all-time and the
+per-model breakdown are summed from that one result, so `ccusage weekly` and `monthly` are never run.
 
 The menu-bar app does not inherit your shell PATH, so it looks for executables itself, in this order:
 

@@ -147,12 +147,13 @@ struct UsageLoadOutcomeTests {
         precondition(delegate.currentToolNotices.sections["usage"]?.headline == "사용량 확인 필요")
 
         overlappingLoaderChecks(delegate)
+        overlapOrderChecks(delegate)
         missingTodayChecks(delegate)
         midnightChecks(delegate)
         outputCapChecks(delegate)
         pipeBoundChecks()
-        partialRefreshChecks(delegate)
-        auxSchemaChecks()
+        dailyOnlyChecks(delegate)
+        dailySchemaChecks(delegate)
 
         print("UsageLoadOutcomeTests: ok")
     }
@@ -204,6 +205,38 @@ extension UsageLoadOutcomeTests {
         delegate.ccusageTimeoutSeconds = savedTimeout
     }
 
+    /// 겹친 두 갱신은 어느 쪽이 먼저 끝나든 "나중에 시작한 쪽"의 값이 남아야 한다(나중에 시작한 실행이 더 최신 기록을 읽는다).
+    /// 완료 시각으로 고르면, 먼저 시작해 먼저 끝난 전체 갱신이 나중에 시작한 새로 고침 결과를 조용히 버린다.
+    static func overlapOrderChecks(_ delegate: AppDelegate) {
+        let savedTimeout = delegate.ccusageTimeoutSeconds
+        delegate.ccusageTimeoutSeconds = 10
+        for mode in ["racefull", "racequick"] {
+            setMode(mode)
+            try? FileManager.default.removeItem(atPath: fakeDir + "/race.n")
+            delegate.currentData = nil
+            delegate.usageLoadOutcome = nil
+            delegate.loadUsageInBackground()
+            // 가짜 npx가 첫 호출 번호를 적은 뒤에 둘째를 띄운다(호출 순서 = 시작 순서).
+            let started = Date().addingTimeInterval(10)
+            while !FileManager.default.fileExists(atPath: fakeDir + "/race.n") && Date() < started {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            precondition(FileManager.default.fileExists(atPath: fakeDir + "/race.n"), "\(mode): 첫 갱신이 시작되지 않았다")
+            delegate.loadUsageQuickInBackground(reason: "order")
+            let deadline = Date().addingTimeInterval(30)
+            while (delegate.isFetching || delegate.isFetchingUsageQuick) && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            precondition(!delegate.isFetching && !delegate.isFetchingUsageQuick, "\(mode): 겹친 로더가 끝나지 않았다")
+            precondition(delegate.usageLoadOutcome == .loaded, "\(mode) 판정: \(String(describing: delegate.usageLoadOutcome))")
+            precondition(delegate.currentData?.today?.totalCost == 2.0,
+                         "\(mode): 나중에 시작한 갱신의 값(2.0)이 남지 않았다: \(delegate.currentData?.today?.totalCost ?? -1)")
+            precondition(delegate.currentData?.allTimeCost == 2.0,
+                         "\(mode): 누적도 나중에 시작한 갱신의 값이어야 한다: \(delegate.currentData?.allTimeCost ?? -1)")
+        }
+        delegate.ccusageTimeoutSeconds = savedTimeout
+    }
+
     /// 유효한 JSON인데 오늘 날짜 항목이 없으면(어제 기록만) 어제 값을 오늘로 보이지 않는다.
     /// 지난 기록(주·월·누적)은 두고 오늘은 0, 판정은 noData, 카드·헤더에는 "오늘 사용 기록 없음" 꼬리말.
     static func missingTodayChecks(_ delegate: AppDelegate) {
@@ -244,7 +277,7 @@ extension UsageLoadOutcomeTests {
 
 // MARK: - 자정 경계
 extension UsageLoadOutcomeTests {
-    /// 처음 한 번은 23:59:59, 그 뒤로는 다음 날 00:00:01을 돌려주는 시계. daily 판정 뒤 weekly·monthly가
+    /// 처음 한 번은 23:59:59, 그 뒤로는 다음 날 00:00:01을 돌려주는 시계. daily 판정 뒤 화면 반영 사이에
     /// 자정을 넘긴 상황을 만든다(실제 날짜와도 겹치지 않게 지난 날짜를 쓴다).
     final class MidnightClock {
         let lock = NSLock()
@@ -421,138 +454,143 @@ extension UsageLoadOutcomeTests {
     }
 }
 
-// MARK: - weekly·monthly만 실패한 부분 갱신
+// MARK: - daily 한 번으로 주·월·누적·모델별 분해를 만든다
 extension UsageLoadOutcomeTests {
-    static func partialRefreshChecks(_ delegate: AppDelegate) {
-        let cap = 256 * 1024
-
-        // 이전 weekly·monthly 값이 없으면 daily 파생값을 쓰되, 부분 실패라고 알린다.
-        let fresh = AppDelegate()
-        fresh.ccusageTimeoutSeconds = 10
-        fresh.ccusageOutputLimitBytes = cap
-        setMode("monthlyexit")
-        runFull(fresh)
-        precondition(fresh.usageLoadOutcome == .loaded, "부분 실패 판정: \(String(describing: fresh.usageLoadOutcome))")
-        precondition(fresh.currentData?.thisWeekCost == 3.0, "새 weekly가 반영되지 않았다: \(fresh.currentData?.thisWeekCost ?? -1)")
-        precondition(fresh.currentData?.thisMonthCost == 1.25,
-                     "이전 값이 없으면 daily 파생값이어야 한다: \(fresh.currentData?.thisMonthCost ?? -1)")
-        let monthlyExitNote = "일부 갱신 실패(월간: 종료 코드 3) · 일별만 최신"
-        precondition(fresh.currentToolNotices.sections["usage"] == nil, "부분 실패가 본문을 안내로 바꿨다")
-        let noPrevious = render(fresh)
-        precondition(noPrevious.cardNote == monthlyExitNote, "카드 꼬리말: \(noPrevious.cardNote ?? "nil")")
-        precondition(noPrevious.summary.hasPrefix("오늘 ") && noPrevious.summary.contains(monthlyExitNote),
-                     "헤더 요약: \(noPrevious.summary)")
-        precondition(noPrevious.label.contains(monthlyExitNote), "접근성 라벨: \(noPrevious.label)")
-
-        // 이전 값이 있으면 monthly가 넘쳐도 이전 월간 합계·모델 분해·누적을 두고, 부분 실패라고 알린다.
-        delegate.ccusageTimeoutSeconds = 10
-        delegate.ccusageOutputLimitBytes = cap
-        setMode("native")
-        runFull(delegate)
-        precondition(delegate.currentData?.thisMonthCost == 9.5, "native monthly: \(delegate.currentData?.thisMonthCost ?? -1)")
-        precondition(delegate.dashboardStaleNotes["usage"] == nil, "정상 전체 갱신에 꼬리말이 붙었다")
-        setMode("monthlyflood")
-        let started = Date()
-        runFull(delegate)
-        precondition(Date().timeIntervalSince(started) < 4, "monthly 상한 초과를 바로 끊지 않았다")
-        let data = delegate.currentData
-        precondition(data?.today?.totalCost == 1.25, "오늘 값: \(data?.today?.totalCost ?? -1)")
-        precondition(data?.thisMonthCost == 9.5, "이전 월간 합계를 daily 파생값으로 바꿨다: \(data?.thisMonthCost ?? -1)")
-        precondition(data?.modelBreakdown.first?.model == "claude-opus-4-8", "이전 모델 분해를 버렸다")
-        precondition(data?.allTimeCost == 20.0, "이전 누적을 버렸다: \(data?.allTimeCost ?? -1)")
-        precondition(data?.thisWeekCost == 3.0, "weekly: \(data?.thisWeekCost ?? -1)")
-        let floodNote = "일부 갱신 실패(월간: 출력 크기 상한 초과) · 일별만 최신"
-        let flooded = render(delegate)
-        precondition(flooded.cardNote == floodNote, "카드 꼬리말: \(flooded.cardNote ?? "nil")")
-        precondition(flooded.summary.hasPrefix("오늘 ") && flooded.summary.contains(floodNote),
-                     "헤더 요약: \(flooded.summary)")
-        precondition(flooded.label.contains(floodNote), "접근성 라벨: \(flooded.label)")
-
-        // 둘 다 같은 원인으로 실패하면 한 번에 적는다. 이전 weekly도 둔다.
-        setMode("auxexit")
-        runFull(delegate)
-        precondition(delegate.currentData?.thisWeekCost == 3.0 && delegate.currentData?.thisMonthCost == 9.5,
-                     "이전 주간·월간 값을 잃었다")
-        precondition(delegate.dashboardStaleNotes["usage"] == "일부 갱신 실패(주간/월간: 종료 코드 3) · 일별만 최신",
-                     "둘 다 실패: \(delegate.dashboardStaleNotes["usage"] ?? "nil")")
-
-        // 다시 다 읽으면 꼬리말이 사라진다.
-        setMode("native")
-        runFull(delegate)
-        precondition(delegate.dashboardStaleNotes["usage"] == nil, "회복 뒤에도 부분 실패 꼬리말이 남았다")
-        delegate.ccusageOutputLimitBytes = ccusageDefaultOutputLimitBytes
+    struct Expected: Decodable {
+        let weekCost: Double
+        let weekTokens: Int
+        let monthCost: Double
+        let monthTokens: Int
+        let allTimeCost: Double
+        let allTimeTokens: Int
+        let topModel: String
+        let topModelCost: Double
+        let modelCount: Int
     }
 
-    /// weekly·monthly가 종료 코드 0으로 JSON 객체를 냈어도 명령별 기간 배열이 없거나 형식이 틀리면 해석 실패다.
-    static func auxSchemaChecks() {
-        func run(_ json: String) -> CcusageRun {
-            CcusageRun(launched: true, timedOut: false, exitStatus: 0, outputTooLarge: false, output: Data(json.utf8))
+    static func calls() -> [String] {
+        let text = (try? String(contentsOfFile: fakeDir + "/calls.log", encoding: .utf8)) ?? ""
+        return text.split(separator: "\n").map(String.init)
+    }
+
+    static func resetCalls() {
+        try? FileManager.default.removeItem(atPath: fakeDir + "/calls.log")
+    }
+
+    static func near(_ a: Double?, _ b: Double) -> Bool {
+        guard let a else { return false }
+        return abs(a - b) < 1e-9
+    }
+
+    /// 전체 갱신은 ccusage를 daily로 한 번만 부르고(weekly·monthly를 부르지 않는다), 이번 주(월요일부터)·이번 달·
+    /// 누적·모델별 분해를 daily 항목 합산으로 만든다. 기대값은 짝인 파이썬 테스트가 같은 고정 자료에서 따로 계산해 둔다.
+    static func dailyOnlyChecks(_ delegate: AppDelegate) {
+        let expected = try! JSONDecoder().decode(
+            Expected.self, from: Data(contentsOf: URL(fileURLWithPath: fakeDir + "/multiday-expected.json")))
+        delegate.ccusageTimeoutSeconds = 10
+        delegate.currentData = nil
+        setMode("multiday")
+        resetCalls()
+        runFull(delegate)
+        precondition(calls() == ["daily"], "전체 갱신이 부른 명령: \(calls())")
+        precondition(delegate.usageLoadOutcome == .loaded, "판정: \(String(describing: delegate.usageLoadOutcome))")
+        let data = delegate.currentData
+        precondition(near(data?.thisWeekCost, expected.weekCost), "이번 주 비용: \(data?.thisWeekCost ?? -1) 기대 \(expected.weekCost)")
+        precondition(data?.thisWeekTokens == expected.weekTokens, "이번 주 토큰: \(data?.thisWeekTokens ?? -1)")
+        precondition(near(data?.thisMonthCost, expected.monthCost), "이번 달 비용: \(data?.thisMonthCost ?? -1) 기대 \(expected.monthCost)")
+        precondition(data?.thisMonthTokens == expected.monthTokens, "이번 달 토큰: \(data?.thisMonthTokens ?? -1)")
+        precondition(near(data?.allTimeCost, expected.allTimeCost), "누적 비용: \(data?.allTimeCost ?? -1)")
+        precondition(data?.allTimeTokens == expected.allTimeTokens, "누적 토큰: \(data?.allTimeTokens ?? -1)")
+        precondition(data?.modelBreakdown.count == expected.modelCount, "모델 수: \(data?.modelBreakdown.count ?? -1)")
+        precondition(data?.modelBreakdown.first?.model == expected.topModel, "1위 모델: \(data?.modelBreakdown.first?.model ?? "nil")")
+        precondition(near(data?.modelBreakdown.first?.cost, expected.topModelCost),
+                     "1위 모델 비용: \(data?.modelBreakdown.first?.cost ?? -1)")
+        precondition(delegate.dashboardStaleNotes["usage"] == nil, "정상 갱신에 꼬리말이 붙었다")
+
+        // quick 갱신도 같은 명령 하나, 같은 값이다.
+        resetCalls()
+        delegate.currentData = nil
+        runQuick(delegate)
+        precondition(calls() == ["daily"], "quick 갱신이 부른 명령: \(calls())")
+        precondition(near(delegate.currentData?.thisMonthCost, expected.monthCost)
+                     && near(delegate.currentData?.thisWeekCost, expected.weekCost), "quick 값이 전체 갱신과 다르다")
+
+        // 합계 블록이 없는 출력이면 누적은 날짜별 값의 합이다(0으로 읽지 않는다).
+        setMode("multidaynototals")
+        delegate.currentData = nil
+        runFull(delegate)
+        precondition(delegate.usageLoadOutcome == .loaded, "합계 없는 출력 판정: \(String(describing: delegate.usageLoadOutcome))")
+        precondition(near(delegate.currentData?.allTimeCost, expected.allTimeCost),
+                     "합계 없는 출력의 누적 비용: \(delegate.currentData?.allTimeCost ?? -1)")
+        precondition(delegate.currentData?.allTimeTokens == expected.allTimeTokens,
+                     "합계 없는 출력의 누적 토큰: \(delegate.currentData?.allTimeTokens ?? -1)")
+        precondition(delegate.currentData?.thisMonthTokens == expected.monthTokens,
+                     "합계 없는 출력의 이번 달 토큰: \(delegate.currentData?.thisMonthTokens ?? -1)")
+
+        // 정기 갱신은 15분에 한 번이다(예전 5분).
+        precondition(ccusageRefreshInterval >= 900, "정기 갱신 간격: \(ccusageRefreshInterval)")
+        delegate.ccusageTimeoutSeconds = 1
+    }
+
+    /// daily가 종료 코드 0으로 JSON 객체를 냈어도 형식이 틀리면 해석 실패다. 주·월·누적을 daily 합산으로 만들므로
+    /// 틀린 값을 0으로 읽어 정상값처럼 그리지 않고, 이전 값을 둔 채 실패로 알린다.
+    static func dailySchemaChecks(_ delegate: AppDelegate) {
+        func ok(_ json: String) -> Bool { ccusageDailyOutputMatchesSchema(Data(json.utf8)) }
+        let day = #""period":"2026-10-21""#
+        for (json, why) in [
+            (#"{"daily":"invalid","totals":{"totalCost":999,"totalTokens":1}}"#, "배열이 아님"),
+            (#"{"totals":{"totalCost":999,"totalTokens":1}}"#, "daily 키 없음"),
+            (#"{"weekly":[]}"#, "다른 명령의 출력"),
+            (#"{"daily":[1,2]}"#, "항목이 객체 아님"),
+            (#"{"daily":[{\#(day),"totalCost":"bad"}]}"#, "비용이 문자열"),
+            (#"{"daily":[{\#(day)}]}"#, "비용 없음"),
+            (#"{"daily":[{\#(day),"totalCost":-5}]}"#, "음수 비용"),
+            (#"{"daily":[{\#(day),"totalCost":true}]}"#, "비용이 불리언"),
+            (#"{"daily":[{"period":123,"totalCost":1}]}"#, "날짜가 숫자"),
+            (#"{"daily":[{"period":"garbage","totalCost":1}]}"#, "날짜 형식이 틀림"),
+            (#"{"daily":[{"period":"2026-10","totalCost":1}]}"#, "월 형식 날짜"),
+            (#"{"daily":[{"period":"2026-10-99","totalCost":1}]}"#, "없는 날짜"),
+            (#"{"daily":[{"period":"2026-02-30","totalCost":1}]}"#, "없는 2월 30일"),
+            (#"{"daily":[{\#(day),"totalCost":1,"inputTokens":"bad"}]}"#, "토큰이 문자열"),
+            (#"{"daily":[{\#(day),"totalCost":1,"outputTokens":1.5}]}"#, "소수 토큰"),
+            (#"{"daily":[{\#(day),"totalCost":1,"cacheReadTokens":-1}]}"#, "음수 토큰"),
+            (#"{"daily":[{\#(day),"totalCost":1,"cacheCreationTokens":true}]}"#, "토큰이 불리언"),
+            (#"{"daily":[{\#(day),"totalCost":1,"modelBreakdowns":{}}]}"#, "모델 내역이 배열 아님"),
+            (#"{"daily":[{\#(day),"totalCost":1,"modelBreakdowns":[{"cost":1}]}]}"#, "모델 이름 없음"),
+            (#"{"daily":[{\#(day),"totalCost":1,"modelBreakdowns":[{"modelName":"x","cost":"bad"}]}]}"#, "모델 비용이 문자열"),
+            (#"{"daily":[{\#(day),"totalCost":1,"modelBreakdowns":[{"modelName":"x","cost":1,"inputTokens":"bad"}]}]}"#, "모델 토큰이 문자열"),
+            (#"{"daily":[],"totals":[]}"#, "합계가 객체 아님"),
+            (#"{"daily":[],"totals":{"totalCost":"x","totalTokens":1}}"#, "합계 비용이 문자열"),
+            (#"{"daily":[],"totals":{"totalCost":-1,"totalTokens":1}}"#, "음수 합계"),
+            (#"{"daily":[],"totals":{"totalCost":1,"totalTokens":1.5}}"#, "합계 토큰이 소수"),
+        ] {
+            precondition(!ok(json), "형식이 틀린 daily 출력(\(why))을 받았다")
         }
-        let previous = Data(#"{"weekly":[],"totals":{"totalCost":1}}"#.utf8)
-        let bad = resolveCcusageAux(weekly: run(#"{"weekly":"invalid","totals":{"totalCost":999}}"#),
-                                    monthly: run(#"{"totals":{"totalCost":999}}"#),
-                                    previousWeekly: previous, previousMonthly: nil, timeoutSeconds: 60)
-        precondition(bad.failures == [CcusageAuxFailure(command: .weekly, failure: .unparsable),
-                                      CcusageAuxFailure(command: .monthly, failure: .unparsable)],
-                     "스키마가 틀린 보조 출력을 성공으로 받았다: \(bad.failures)")
-        precondition(bad.weekly == previous && bad.monthly == nil, "스키마 실패 뒤 이전 값·daily 폴백을 쓰지 않았다")
+        // 빈 배열, 합계 없는 출력, 필드가 맞는 항목과 합계는 정상이다. 월요일이 아닌 날짜도 daily에서는 정상이다.
+        precondition(ok(#"{"daily":[]}"#) && ok(#"{"daily":[],"totals":{"totalCost":0,"totalTokens":0}}"#), "빈 daily를 실패로 봤다")
+        precondition(ok(#"{"daily":[],"totals":{}}"#), "빈 totals를 실패로 봤다")
+        precondition(ok(#"{"daily":[{\#(day),"totalCost":1.5}]}"#), "토큰 칸이 없는 항목을 실패로 봤다")
+        precondition(ok(#"{"daily":[{\#(day),"totalCost":1.5,"inputTokens":4,"outputTokens":6,"cacheCreationTokens":0,"cacheReadTokens":0,"totalTokens":10,"modelsUsed":["claude-x"],"modelBreakdowns":[{"modelName":"claude-x","cost":1.5,"inputTokens":4,"outputTokens":6,"cacheCreationTokens":0,"cacheReadTokens":0}]}],"totals":{"totalCost":1.5,"totalTokens":10}}"#),
+                     "정상 daily 출력을 실패로 봤다")
 
-        // 명령 키가 바뀌어 들어온 경우(주간 결과에 monthly 배열)도 실패다.
-        let swapped = resolveCcusageAux(weekly: run(#"{"monthly":[]}"#), monthly: run(#"{"monthly":[]}"#),
-                                        previousWeekly: nil, previousMonthly: nil, timeoutSeconds: 60)
-        precondition(swapped.failures == [CcusageAuxFailure(command: .weekly, failure: .unparsable)],
-                     "명령별 배열 키를 보지 않았다: \(swapped.failures)")
-
-        // 객체가 아닌 원소의 배열도 해석기가 읽지 못하므로 실패다.
-        let scalars = resolveCcusageAux(weekly: run(#"{"weekly":[1,2]}"#), monthly: run(#"{"monthly":[]}"#),
-                                        previousWeekly: nil, previousMonthly: nil, timeoutSeconds: 60)
-        precondition(scalars.failures == [CcusageAuxFailure(command: .weekly, failure: .unparsable)],
-                     "객체가 아닌 배열을 받았다: \(scalars.failures)")
-
-        // 기간 항목·누적 합계의 필드 형식이 틀리면 실패다(해석기가 0으로 읽어 정상값처럼 보이게 된다).
-        let malformed: [(String, String)] = [
-            (#"{"weekly":[{"period":"2020-01-06","totalCost":"bad","totalTokens":1}]}"#, "비용이 문자열"),
-            (#"{"weekly":[{"period":123,"totalCost":999,"totalTokens":1}]}"#, "기간이 숫자"),
-            (#"{"weekly":[{"period":"2020-01-06","totalTokens":1}]}"#, "비용 없음"),
-            (#"{"weekly":[{"period":"2020-01-06","totalCost":1,"totalTokens":true}]}"#, "토큰이 불리언"),
-            (#"{"weekly":[],"totals":{"totalCost":"x","totalTokens":1}}"#, "합계 비용이 문자열"),
-            (#"{"weekly":[],"totals":[]}"#, "합계가 객체 아님"),
-            (#"{"weekly":[{"period":"2020-01-06","totalCost":-5,"totalTokens":1}]}"#, "음수 비용"),
-            (#"{"weekly":[{"period":"2020-01-06","totalCost":1,"totalTokens":1.5}]}"#, "소수 토큰"),
-            (#"{"weekly":[{"period":"2020-01-06","totalCost":1,"totalTokens":-1}]}"#, "음수 토큰"),
-            (#"{"weekly":[{"period":"garbage","totalCost":1,"totalTokens":1}]}"#, "기간 형식이 틀림"),
-            (#"{"weekly":[{"period":"2020-01","totalCost":1,"totalTokens":1}]}"#, "주간에 월 형식"),
-            (#"{"weekly":[{"period":"2026-10-99","totalCost":1,"totalTokens":1}]}"#, "없는 날짜"),
-            (#"{"weekly":[{"period":"2026-02-30","totalCost":1,"totalTokens":1}]}"#, "없는 2월 30일"),
-            (#"{"weekly":[{"period":"2026-10-21","totalCost":1,"totalTokens":1}]}"#, "월요일이 아닌 주 시작일"),
-            (#"{"weekly":[],"totals":{"totalCost":-1,"totalTokens":1}}"#, "음수 합계"),
-            (#"{"weekly":[{"period":"2020-01-06","totalCost":1,"totalTokens":1,"modelBreakdowns":[{"modelName":"x","cost":"bad","inputTokens":1}]}]}"#, "모델 비용이 문자열"),
-            (#"{"weekly":[{"period":"2020-01-06","totalCost":1,"totalTokens":1,"modelBreakdowns":[{"modelName":"x","cost":1,"inputTokens":"bad"}]}]}"#, "모델 토큰이 문자열"),
-            (#"{"weekly":[{"period":"2020-01-06","totalCost":1,"totalTokens":1,"modelBreakdowns":[{"cost":1}]}]}"#, "모델 이름 없음"),
-            (#"{"weekly":[{"period":"2020-01-06","totalCost":1,"totalTokens":1,"modelBreakdowns":{}}]}"#, "모델 내역이 배열 아님"),
-        ]
-        // 월간은 YYYY-MM만 받는다.
-        let monthlyWeekShape = resolveCcusageAux(weekly: run(#"{"weekly":[]}"#),
-                                                 monthly: run(#"{"monthly":[{"period":"2020-01-06","totalCost":1,"totalTokens":1}]}"#),
-                                                 previousWeekly: nil, previousMonthly: nil, timeoutSeconds: 60)
-        precondition(monthlyWeekShape.failures == [CcusageAuxFailure(command: .monthly, failure: .unparsable)],
-                     "월간에 주 형식 기간을 받았다: \(monthlyWeekShape.failures)")
-        let badMonth = resolveCcusageAux(weekly: run(#"{"weekly":[]}"#),
-                                         monthly: run(#"{"monthly":[{"period":"2026-13","totalCost":1,"totalTokens":1}]}"#),
-                                         previousWeekly: nil, previousMonthly: nil, timeoutSeconds: 60)
-        precondition(badMonth.failures == [CcusageAuxFailure(command: .monthly, failure: .unparsable)],
-                     "13월을 받았다: \(badMonth.failures)")
-        for (json, why) in malformed {
-            let r = resolveCcusageAux(weekly: run(json), monthly: run(#"{"monthly":[]}"#),
-                                      previousWeekly: nil, previousMonthly: nil, timeoutSeconds: 60)
-            precondition(r.failures == [CcusageAuxFailure(command: .weekly, failure: .unparsable)],
-                         "형식이 틀린 보조 출력(\(why))을 받았다: \(r.failures)")
+        // 실제 로더: 정상값을 읽은 뒤 형식이 틀린 출력이 오면 0으로 덮지 않고 이전 값을 둔 채 실패로 알린다.
+        delegate.ccusageTimeoutSeconds = 10
+        setMode("multiday")
+        runFull(delegate)
+        let before = delegate.currentData
+        precondition(delegate.usageLoadOutcome == .loaded && before != nil)
+        for loader in [runFull, runQuick] {
+            setMode("badcost")
+            loader(delegate)
+            precondition(delegate.usageLoadOutcome == .failed(.unparsable),
+                         "형식이 틀린 daily 판정: \(String(describing: delegate.usageLoadOutcome))")
+            precondition(delegate.currentData?.thisMonthCost == before?.thisMonthCost
+                         && delegate.currentData?.thisWeekCost == before?.thisWeekCost
+                         && delegate.currentData?.today?.totalCost == before?.today?.totalCost,
+                         "형식이 틀린 출력이 이전 값을 덮었다")
+            precondition(delegate.dashboardStaleNotes["usage"] == "갱신 실패(출력 해석 실패) · 이전 값",
+                         "꼬리말: \(delegate.dashboardStaleNotes["usage"] ?? "nil")")
         }
-
-        // 빈 배열, 필드가 맞는 항목과 합계는 정상이다.
-        let ok = resolveCcusageAux(weekly: run(#"{"weekly":[{"period":"2026-10-19","totalCost":1,"totalTokens":1}]}"#),
-                                   monthly: run(#"{"monthly":[{"period":"2020-01","totalCost":1.5,"totalTokens":10,"modelBreakdowns":[{"modelName":"claude-x","cost":1.5,"inputTokens":4,"outputTokens":6,"cacheCreationTokens":0,"cacheReadTokens":0}]}],"totals":{"totalCost":1.5,"totalTokens":10}}"#),
-                                   previousWeekly: nil, previousMonthly: nil, timeoutSeconds: 60)
-        precondition(ok.failures.isEmpty, "정상 보조 출력을 실패로 봤다: \(ok.failures)")
+        delegate.ccusageTimeoutSeconds = 1
     }
 }

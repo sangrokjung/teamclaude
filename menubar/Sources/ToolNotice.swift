@@ -149,76 +149,32 @@ func ccusageToolNotice(installed: Bool, outcome: CcusageLoadOutcome?, hasData: B
     }
 }
 
-/// 전체 갱신에서 daily 뒤에 돌리는 보조 명령. 실패해도 daily 값은 보이므로 부분 실패로 따로 센다.
-enum CcusageAuxCommand: Equatable {
-    case weekly
-    case monthly
-
-    var label: String {
-        switch self {
-        case .weekly: return L10n.ccusageWeekly
-        case .monthly: return L10n.ccusageMonthly
-        }
+/// ccusage daily가 내는 날짜인가. 실제 있는 날짜의 YYYY-MM-DD여야 한다(정규식만으로는 2026-13-01·2026-02-30을
+/// 걸러내지 못한다). 해석기가 이 문자열을 이번 주(월요일 키 이상)·이번 달(YYYY-MM 접두)로 묶는 데 쓴다.
+func ccusageDayPeriodIsValid(_ period: String) -> Bool {
+    let parts = period.split(separator: "-", omittingEmptySubsequences: false)
+    let expected = [4, 2, 2]
+    guard parts.count == expected.count,
+          zip(parts, expected).allSatisfy({ $0.count == $1 && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }) else {
+        return false
     }
-
-    /// ccusage가 내는 기간인가. 월간은 실제 있는 달의 YYYY-MM, 주간은 실제 있는 날짜의 YYYY-MM-DD이면서
-    /// 월요일이어야 한다(해석기가 이번 주를 월요일 키로 찾는다). 정규식만으로는 2026-13·2026-02-30을 걸러내지 못한다.
-    func periodMatches(_ period: String) -> Bool {
-        let parts = period.split(separator: "-", omittingEmptySubsequences: false)
-        let expected = self == .weekly ? [4, 2, 2] : [4, 2]
-        guard parts.count == expected.count,
-              zip(parts, expected).allSatisfy({ $0.count == $1 && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }) else {
-            return false
-        }
-        let numbers = parts.compactMap { Int($0) }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC")!
-        let components = DateComponents(year: numbers[0], month: numbers[1], day: self == .weekly ? numbers[2] : 1)
-        guard let date = calendar.date(from: components),
-              calendar.component(.year, from: date) == components.year,
-              calendar.component(.month, from: date) == components.month,
-              calendar.component(.day, from: date) == components.day else { return false }
-        return self == .monthly || calendar.component(.weekday, from: date) == 2
-    }
-
-    /// ccusage JSON에서 이 명령의 기간 배열 키.
-    var arrayKey: String {
-        switch self {
-        case .weekly: return "weekly"
-        case .monthly: return "monthly"
-        }
-    }
-}
-
-/// daily는 읽었는데 실패한 보조 명령과 그 원인.
-struct CcusageAuxFailure: Equatable {
-    let command: CcusageAuxCommand
-    let failure: CcusageFailure
-}
-
-/// 보조 명령 실패 꼬리말. 같은 원인은 "주간/월간: 원인"으로 묶고, 다르면 쉼표로 나눈다. 실패가 없으면 nil.
-func ccusagePartialNote(_ failures: [CcusageAuxFailure]) -> String? {
-    guard !failures.isEmpty else { return nil }
-    var groups: [(cause: String, commands: [String])] = []
-    for item in failures {
-        if let index = groups.firstIndex(where: { $0.cause == item.failure.label }) {
-            groups[index].commands.append(item.command.label)
-        } else {
-            groups.append((item.failure.label, [item.command.label]))
-        }
-    }
-    let body = groups.map { "\($0.commands.joined(separator: "/")): \($0.cause)" }.joined(separator: ", ")
-    return L10n.ccusagePartialNote(body)
+    let numbers = parts.compactMap { Int($0) }
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: "UTC")!
+    let components = DateComponents(year: numbers[0], month: numbers[1], day: numbers[2])
+    guard let date = calendar.date(from: components) else { return false }
+    return calendar.component(.year, from: date) == components.year
+        && calendar.component(.month, from: date) == components.month
+        && calendar.component(.day, from: date) == components.day
 }
 
 /// 사용량 카드·헤더에 붙는 꼬리말. 이전 값을 남긴 채 갱신이 실패했거나, 지난 기록은 읽었는데 오늘 날짜 항목이
-/// 없을 때(오늘은 0으로 보인다), daily는 읽었는데 weekly·monthly가 실패했을 때(partial). 그 외에는 nil.
-/// daily 자체가 실패했으면 그 꼬리말만 쓴다(보이는 값 전체가 이전 값이다).
-func ccusageStaleNote(outcome: CcusageLoadOutcome?, hasData: Bool, partial: [CcusageAuxFailure] = []) -> String? {
+/// 없을 때(오늘은 0으로 보인다). 그 외에는 nil.
+func ccusageStaleNote(outcome: CcusageLoadOutcome?, hasData: Bool) -> String? {
     guard hasData, let outcome else { return nil }
     switch outcome {
-    case .loaded: return ccusagePartialNote(partial)
-    case .noData: return [L10n.ccusageNoTodayUsage, ccusagePartialNote(partial)].compactMap { $0 }.joined(separator: " · ")
+    case .loaded: return nil
+    case .noData: return L10n.ccusageNoTodayUsage
     case .failed(let failure): return L10n.ccusageStaleFailed(failure.label)
     }
 }
