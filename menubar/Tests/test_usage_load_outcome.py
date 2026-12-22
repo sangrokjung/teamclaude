@@ -55,6 +55,13 @@ case "$mode" in
     exit 0 ;;
   multiday) cat "$dir/multiday.json" ;;
   badcost) cat "$dir/badcost.json" ;;
+  racefull|racequick)
+    # 겹친 두 갱신의 완료 순서를 고정한다. 첫 호출(먼저 시작)은 옛 값, 둘째 호출(나중에 시작)은 새 값을 낸다.
+    # racefull: 먼저 시작한 쪽이 먼저 끝난다. racequick: 나중에 시작한 쪽이 먼저 끝난다.
+    n=$(cat "$dir/race.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$dir/race.n"
+    if [ "$mode" = racefull ]; then first=1.0; second=2.0; else first=2.5; second=0.5; fi
+    if [ "$n" -eq 1 ]; then /bin/sleep "$first"; cat "$dir/race-old.json"
+    else /bin/sleep "$second"; cat "$dir/race-new.json"; fi ;;
 esac
 """
 
@@ -147,6 +154,13 @@ class UsageLoadOutcomeTests(unittest.TestCase):
                            "cacheCreationTokens": 0, "cacheReadTokens": 0}],
                 "totals": {"totalCost": 0, "totalTokens": 2},
             }))
+            # 겹친 갱신 순서 검사용: 먼저 시작한 실행이 읽은 옛 값과 나중에 시작한 실행이 읽은 새 값.
+            for name, cost in (("race-old.json", 1.0), ("race-new.json", 2.0)):
+                (fake / name).write_text(json.dumps({
+                    "daily": [{"period": today, "totalCost": cost, "inputTokens": 10, "outputTokens": 5,
+                               "cacheCreationTokens": 0, "cacheReadTokens": 0}],
+                    "totals": {"totalCost": cost, "totalTokens": 15},
+                }))
             home = folder / "home"
             home.mkdir()
             env = {key: value for key, value in os.environ.items() if not key.startswith("CC_MENUBAR_")}

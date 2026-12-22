@@ -17,7 +17,8 @@ Intent: [docs/intents/2026-12-22-menubar-ccusage-single-run.md](../intents/2026-
   - 누적: daily `totals` 블록의 칸(`totalCost`·`totalTokens`)이 있으면 그 값, 없는 칸은 항목 합. 빈 `totals`(`{}`)를 0으로 읽지 않는다.
   - 모델별 분해: 이번 달 daily 항목의 `modelBreakdowns`를 모델 이름으로 합산.
 - daily 출력 형식 검사(`ccusageDailyOutputMatchesSchema`)를 통과해야 화면에 올린다. 항목마다 `period`가 실제 있는 날짜(`YYYY-MM-DD`)이고, `totalCost`·토큰 칸·모델 분해가 숫자 형식에 맞아야 하고, `totals`는 객체이며 들어 있는 칸이 숫자 형식에 맞아야 한다(기록이 없을 때의 빈 `totals`는 정상이다). 하나라도 어긋나면 출력 전체를 버리고 "해석 실패"로 판정해 직전 값을 유지한다(틀린 합계를 올리지 않는다).
-- 정기 갱신 주기를 300초에서 900초(`ccusageRefreshInterval`)로 늘린다. 패널을 열 때의 빠른 갱신 경로는 그대로다.
+- 정기 갱신 주기를 300초에서 900초(`ccusageRefreshInterval`)로 늘린다. 그 사이에는 사람이 새로 고침을 누를 때만 다시 읽는다(패널을 여는 것만으로는 읽지 않는다. 종전과 같다).
+- 전체 갱신과 새로 고침(quick)이 겹치면 끝난 순서가 아니라 시작한 순서로 최신을 가린다(`usageRequestSeq`·`claimUsageResult`). 두 경로가 이제 같은 daily 스냅샷을 내므로 나중에 시작한 요청의 결과 전체를 반영하고, 먼저 시작한 요청이 늦게 끝나면 버린다. 종전의 완료 시각 비교와 오늘 값만 이어 붙이던 처리(`replacingToday`)는 지운다.
 
 ## 하지 않는 것
 
@@ -32,6 +33,7 @@ Intent: [docs/intents/2026-12-22-menubar-ccusage-single-run.md](../intents/2026-
 3. 형식이 어긋난 daily 출력은 "해석 실패"로 판정되고, 직전 값이 화면에 남으며 "갱신 실패(출력 해석 실패) · 이전 값" 꼬리말이 붙는다.
 4. 정기 갱신 주기가 900초 이상이다.
 5. 실제 ccusage 출력에서 daily 합산이 `weekly`·`monthly`의 직접 값과 같다(배포 전 한 번, 배포 뒤 로그 한 번).
+6. 전체 갱신 도중에 새로 고침을 눌러 두 실행이 겹치면, 어느 쪽이 먼저 끝나든 나중에 시작한 실행의 값이 화면에 남는다.
 
 ## 검증
 
@@ -48,4 +50,5 @@ Intent: [docs/intents/2026-12-22-menubar-ccusage-single-run.md](../intents/2026-
 ## Verification
 
 - 2026-12-22 워커(studio2)에서 대상 시험만 실행. 1회차는 `test_usage_load_outcome.py`가 실패했다(기록이 없을 때의 빈 `totals`를 새 형식 검사가 "해석 실패"로 걸러 "사용량 데이터 없음" 안내가 나오지 않음, `UsageLoadOutcomeTests.swift:116`). 빈 `totals` 허용과 칸별 누적 계산으로 고친 뒤 2회차에 전부 통과: `ToolNoticeTests`, `test_usage_load_outcome.py`(1), `test_tool_notice_wiring.py`(9), `test_teamcodex_dashboard_source.py`(2), `test_usage_regressions.py`(7).
+- 독립 검토 1회차 지적(먼저 시작해 먼저 끝난 전체 갱신이 나중에 시작한 새로 고침 결과를 버림)을 시험으로 먼저 재현했다: 고치기 전 판본에서 `overlapOrderChecks`가 `racefull: 나중에 시작한 갱신의 값(2.0)이 남지 않았다: 1.0`으로 실패. 시작 순번 판정으로 고친 뒤 통과(기준 6).
 - 기준 5(실제 출력 대조)와 배포 전후 CPU는 배포 뒤 이 절에 이어 적는다.

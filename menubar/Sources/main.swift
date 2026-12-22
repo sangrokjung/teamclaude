@@ -1235,7 +1235,7 @@ func runCcusageRaw(_ subcommand: String) -> Data? {
 let ccusageDefaultTimeoutSeconds: Double = 60
 
 /// ccusage 정기 갱신 간격. daily 한 번이 사용 기록 전체(수십 GB)를 읽어 십수 초 동안 코어 여러 개를 쓰므로
-/// 15분에 한 번만 돈다. 패널을 열거나 새로 고침을 누르면 그때 바로 다시 읽는다.
+/// 15분에 한 번만 돈다. 그 사이에는 사람이 새로 고침을 누를 때만 다시 읽는다(패널을 여는 것만으로는 읽지 않는다).
 let ccusageRefreshInterval: TimeInterval = 900
 
 /// ccusage stdout 한 번의 크기 상한. 실제 daily JSON은 수백 KB(오래 쓴 기록도 수 MB)라 32MB면 넉넉하다.
@@ -1911,42 +1911,6 @@ func formatKRWShort(_ usd: Double, rate: Double) -> String {
     }
     let f = NumberFormatter(); f.numberStyle = .decimal; f.maximumFractionDigits = 0
     return sign + "₩" + (f.string(from: NSNumber(value: absK)) ?? "\(Int(absK))")
-}
-
-func dailyUsageTotalTokens(_ daily: DailyUsage) -> Int {
-    daily.inputTokens + daily.cacheCreationTokens + daily.cacheReadTokens + daily.outputTokens
-}
-
-func replacingToday(in data: UsageData, with freshToday: DailyUsage) -> UsageData {
-    guard let previousToday = data.today, previousToday.period == freshToday.period else { return data }
-    let costDelta = freshToday.totalCost - previousToday.totalCost
-    let tokenDelta = dailyUsageTotalTokens(freshToday) - dailyUsageTotalTokens(previousToday)
-
-    func replacePoint(_ point: DayPoint) -> DayPoint {
-        guard point.date == freshToday.period else { return point }
-        return DayPoint(date: point.date, cost: freshToday.totalCost, tokens: dailyUsageTotalTokens(freshToday))
-    }
-
-    let recent7Days = data.recent7Days.map(replacePoint)
-    let recent14Days = data.recent14Days.map(replacePoint)
-
-    return UsageData(
-        today: freshToday,
-        weeklyTotalCost: max(0, data.weeklyTotalCost + costDelta),
-        thisWeekCost: max(0, data.thisWeekCost + costDelta),
-        thisWeekTokens: max(0, data.thisWeekTokens + tokenDelta),
-        thisMonthCost: max(0, data.thisMonthCost + costDelta),
-        thisMonthTokens: max(0, data.thisMonthTokens + tokenDelta),
-        allTimeCost: max(0, data.allTimeCost + costDelta),
-        allTimeTokens: max(0, data.allTimeTokens + tokenDelta),
-        totalDays: data.totalDays,
-        usdKrwRate: data.usdKrwRate,
-        modelBreakdown: data.modelBreakdown,
-        last7Costs: recent7Days.isEmpty ? data.last7Costs : recent7Days.map { $0.cost },
-        last14Costs: recent14Days.isEmpty ? data.last14Costs : recent14Days.map { $0.cost },
-        recent7Days: recent7Days,
-        recent14Days: recent14Days
-    )
 }
 
 // MARK: - 병렬 Claude Code 세션 감지
@@ -5321,8 +5285,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var parallelCount = 0   // 현재 병렬 실행 중인 Claude Code 인스턴스 수
     var isFetching = false  // ccusage 전체 호출 진행 중 플래그 (동시 호출 방지 — 좀비 누적 차단)
     var isFetchingUsageQuick = false  // 전체 호출 중 수동 새로고침용 daily quick 경로
-    var lastFullUsageCompletedAt: Date?
-    var lastUsageQuickCompletedAt: Date?
+    /// 사용량 갱신 요청 순번. 전체·quick 두 경로가 같은 daily 스냅샷을 읽으므로, 겹쳤을 때는 끝난 순서가 아니라
+    /// 시작한 순서로 최신을 가린다(나중에 시작한 실행이 더 최신 기록을 읽는다).
+    var usageRequestSeq = 0
+    /// 화면에 반영한 마지막 요청 순번. 이보다 먼저 시작한 요청의 결과는 버린다.
+    var appliedUsageSeq = 0
+
+    /// 이 요청의 결과를 반영해도 되는가. 더 나중에 시작한 요청이 이미 반영됐으면 false.
+    func claimUsageResult(_ seq: Int) -> Bool {
+        guard seq > appliedUsageSeq else { return false }
+        appliedUsageSeq = seq
+        return true
+    }
     var teamClaudeRefreshCoordinator = TeamClaudeRefreshCoordinator()
     var isRefreshingTeamClaude: Bool { teamClaudeRefreshCoordinator.isRunning }
     var isRefreshingCodex = false
@@ -6352,7 +6326,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         isFetching = true
-        let startedAt = Date()
+        usageRequestSeq += 1
+        let seq = usageRequestSeq
         let timeout = ccusageTimeoutSeconds
         let outputLimit = ccusageOutputLimitBytes
         let clock = ccusageClock
@@ -6376,6 +6351,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let self = self else { return }
                     self.isFetching = false
                     self.ccusageInstalledState = true
+                    guard self.claimUsageResult(seq) else {
+                        print("CCUSAGE-FULL-DROP: 더 나중에 시작한 갱신 결과 유지")
+                        fflush(stdout)
+                        self.updateTitle()
+                        return
+                    }
                     self.usageLoadOutcome = daily.outcome
                     self.scheduleDashboardRefresh(reason: "loadUsageInBackground")
                     self.updateTitle()
@@ -6391,21 +6372,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self = self else { return }
                 self.isFetching = false
                 self.ccusageInstalledState = true
+                guard self.claimUsageResult(seq) else {
+                    print("CCUSAGE-FULL-DROP: 더 나중에 시작한 갱신 결과 유지")
+                    fflush(stdout)
+                    self.updateTitle()
+                    return
+                }
                 self.usageLoadOutcome = daily.outcome
-                self.lastFullUsageCompletedAt = Date()
                 if let data = data {
-                    var finalData = data
-                    if let quickAt = self.lastUsageQuickCompletedAt,
-                       quickAt > startedAt,
-                       let currentToday = self.currentData?.today,
-                       let parsedToday = data.today,
-                       currentToday.period == parsedToday.period,
-                       currentToday.totalCost > parsedToday.totalCost {
-                        finalData = replacingToday(in: data, with: currentToday)
-                        print("CCUSAGE-FULL-MERGE: quick today 유지 cost=\(currentToday.totalCost)")
-                        fflush(stdout)
-                    }
-                    self.currentData = finalData // 실패 시 기존 데이터 유지 (깜빡임 방지)
+                    self.currentData = data // 실패 시 기존 데이터 유지 (깜빡임 방지)
                 }
                 self.scheduleDashboardRefresh(reason: "loadUsageInBackground")
                 self.updateTitle()
@@ -6421,7 +6396,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         isFetchingUsageQuick = true
-        let startedAt = Date()
+        usageRequestSeq += 1
+        let seq = usageRequestSeq
         let timeout = ccusageTimeoutSeconds
         let outputLimit = ccusageOutputLimitBytes
         let clock = ccusageClock
@@ -6434,8 +6410,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.isFetchingUsageQuick = false
-                if let lastFull = self.lastFullUsageCompletedAt, lastFull > startedAt {
-                    print("CCUSAGE-QUICK-DROP[\(reason)]: 더 최신 full 결과 유지")
+                guard self.claimUsageResult(seq) else {
+                    print("CCUSAGE-QUICK-DROP[\(reason)]: 더 나중에 시작한 갱신 결과 유지")
                     fflush(stdout)
                     self.updateTitle()
                     return
@@ -6443,7 +6419,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.usageLoadOutcome = daily.outcome
                 if let quickData = quickData {
                     self.currentData = quickData
-                    self.lastUsageQuickCompletedAt = Date()
                 }
                 self.scheduleDashboardRefresh(reason: "loadUsageQuickInBackground")
                 self.updateTitle()

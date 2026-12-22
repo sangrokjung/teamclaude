@@ -147,6 +147,7 @@ struct UsageLoadOutcomeTests {
         precondition(delegate.currentToolNotices.sections["usage"]?.headline == "사용량 확인 필요")
 
         overlappingLoaderChecks(delegate)
+        overlapOrderChecks(delegate)
         missingTodayChecks(delegate)
         midnightChecks(delegate)
         outputCapChecks(delegate)
@@ -201,6 +202,38 @@ extension UsageLoadOutcomeTests {
         precondition(!delegate.isFetching && !delegate.isFetchingUsageQuick, "겹친 로더가 끝나지 않았다")
         precondition(delegate.usageLoadOutcome == .loaded, "겹친 로더 판정: \(String(describing: delegate.usageLoadOutcome))")
         precondition(delegate.currentData?.today?.totalCost == 1.25, "겹친 로더 값: \(delegate.currentData?.today?.totalCost ?? -1)")
+        delegate.ccusageTimeoutSeconds = savedTimeout
+    }
+
+    /// 겹친 두 갱신은 어느 쪽이 먼저 끝나든 "나중에 시작한 쪽"의 값이 남아야 한다(나중에 시작한 실행이 더 최신 기록을 읽는다).
+    /// 완료 시각으로 고르면, 먼저 시작해 먼저 끝난 전체 갱신이 나중에 시작한 새로 고침 결과를 조용히 버린다.
+    static func overlapOrderChecks(_ delegate: AppDelegate) {
+        let savedTimeout = delegate.ccusageTimeoutSeconds
+        delegate.ccusageTimeoutSeconds = 10
+        for mode in ["racefull", "racequick"] {
+            setMode(mode)
+            try? FileManager.default.removeItem(atPath: fakeDir + "/race.n")
+            delegate.currentData = nil
+            delegate.usageLoadOutcome = nil
+            delegate.loadUsageInBackground()
+            // 가짜 npx가 첫 호출 번호를 적은 뒤에 둘째를 띄운다(호출 순서 = 시작 순서).
+            let started = Date().addingTimeInterval(10)
+            while !FileManager.default.fileExists(atPath: fakeDir + "/race.n") && Date() < started {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+            precondition(FileManager.default.fileExists(atPath: fakeDir + "/race.n"), "\(mode): 첫 갱신이 시작되지 않았다")
+            delegate.loadUsageQuickInBackground(reason: "order")
+            let deadline = Date().addingTimeInterval(30)
+            while (delegate.isFetching || delegate.isFetchingUsageQuick) && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            precondition(!delegate.isFetching && !delegate.isFetchingUsageQuick, "\(mode): 겹친 로더가 끝나지 않았다")
+            precondition(delegate.usageLoadOutcome == .loaded, "\(mode) 판정: \(String(describing: delegate.usageLoadOutcome))")
+            precondition(delegate.currentData?.today?.totalCost == 2.0,
+                         "\(mode): 나중에 시작한 갱신의 값(2.0)이 남지 않았다: \(delegate.currentData?.today?.totalCost ?? -1)")
+            precondition(delegate.currentData?.allTimeCost == 2.0,
+                         "\(mode): 누적도 나중에 시작한 갱신의 값이어야 한다: \(delegate.currentData?.allTimeCost ?? -1)")
+        }
         delegate.ccusageTimeoutSeconds = savedTimeout
     }
 
