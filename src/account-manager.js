@@ -25,6 +25,7 @@ import {
   clearPinTimers,
   drainPinWaiter,
   enqueuePinWaiter,
+  keepsHomeInWarmup,
   notePinQueueFull,
   notePromptTokens,
   pinWaitTarget,
@@ -379,9 +380,10 @@ export class AccountManager {
   }
 
   /** Whether connection/session affinity applies to this acquire at all. */
-  _affinityApplies(affOk, model, creditScope) {
+  _affinityApplies(affOk, model, creditScope, affinityKey = null) {
     return affOk && !this._isByokScope(creditScope)
-      && !this.accounts.some(acc => this._isWarmupTarget(acc, model));
+      && (keepsHomeInWarmup(this, affinityKey)
+        || !this.accounts.some(acc => this._isWarmupTarget(acc, model)));
   }
 
   /**
@@ -646,7 +648,7 @@ export class AccountManager {
     // a stale entry left by a removeAccount that re-indexed the array.)
     // A /byok request skips the hint: its lane prefers API-key credit over
     // whatever subscription account the connection last used.
-    const affinityOn = this._affinityApplies(affOk, model, creditScope);
+    const affinityOn = this._affinityApplies(affOk, model, creditScope, affinityKey);
     if (affinityOn) {
       const a = this._affinity.get(affinityKey);
       // Require the home to be MEASURED — not just past its warm-up tries. A

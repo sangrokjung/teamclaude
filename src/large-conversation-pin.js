@@ -30,7 +30,8 @@ export const PIN_RECHECK_MS = 250;
  * Effective large-conversation pin settings: mode 'off' | 'shadow' | 'on'
  * (env `TEAMCLAUDE_PIN_LARGE` over config `mode`, default 'shadow'; without a
  * route log there is nowhere to write the records, so it is 'off'),
- * `minTokens` (> 0) and `maxWaitMs` (clamped to 1 s .. 5 min).
+ * `minTokens` (> 0), `maxWaitMs` (clamped to 1 s .. 5 min) and `warmup`
+ * (default false, only read in mode 'on'; see `keepsHomeInWarmup`).
  */
 export function resolveLargeConversationPin(raw, envMode, routeLog = true) {
   const cfg = raw && typeof raw === 'object' ? raw : {};
@@ -42,7 +43,7 @@ export function resolveLargeConversationPin(raw, envMode, routeLog = true) {
   const requested = norm(envMode) ?? norm(cfg.mode);
   let mode = requested === 'off' || requested === 'on' ? requested : 'shadow';
   if (!routeLog) mode = 'off';
-  return { mode, minTokens, maxWaitMs };
+  return { mode, minTokens, maxWaitMs, warmup: cfg.warmup === true };
 }
 
 function isObjectKey(key) {
@@ -54,6 +55,21 @@ export function notePromptTokens(am, affinityKey, tokens) {
   if (am.pinLarge.mode === 'off' || !isObjectKey(affinityKey)) return;
   if (!(Number.isFinite(tokens) && tokens > 0)) return;
   am._promptTokens.set(affinityKey, tokens);
+}
+
+/**
+ * May this conversation keep its home although some account is still
+ * unmeasured (config `largeConversationPin.warmup`)? Warm-up skips affinity so
+ * one connection cannot starve the others of quota data, but every rollover of
+ * any account's quota window restarts it, and a big conversation then rewrites
+ * its whole prompt cache on another account. New and small conversations (and
+ * the active probe) still do the measuring. The home's own usability is checked
+ * by the callers, exactly as outside warm-up.
+ */
+export function keepsHomeInWarmup(am, affinityKey) {
+  return am.pinLarge.mode === 'on' && am.pinLarge.warmup === true
+    && isObjectKey(affinityKey)
+    && am._promptTokens.get(affinityKey) >= am.pinLarge.minTokens;
 }
 
 // ---------------------------------------------------------------- shadow ----
@@ -154,7 +170,7 @@ function homeCanServe(am, home, model, exclude, creditScope) {
 export function pinWaitTarget(am, { exclude, affinityKey, model, preferredAccountUuid, creditScope }) {
   if (am.pinLarge.mode !== 'on' || preferredAccountUuid != null) return null;
   const affOk = isObjectKey(affinityKey);
-  if (!am._affinityApplies(affOk, model, creditScope)) return null;
+  if (!am._affinityApplies(affOk, model, creditScope, affinityKey)) return null;
   const home = am._affinity.get(affinityKey);
   if (!home) return null;
   const tokens = am._promptTokens.get(affinityKey);
