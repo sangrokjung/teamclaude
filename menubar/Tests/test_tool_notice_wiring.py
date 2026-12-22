@@ -107,6 +107,10 @@ class ToolNoticeWiringTests(unittest.TestCase):
                 self.assertIn("loadCcusageDaily(timeoutSeconds: timeout, outputLimitBytes: outputLimit, clock: clock)", body)
                 self.assertIn("self.usageLoadOutcome = daily.outcome", body)
                 self.assertNotIn('runCcusageRaw("daily")', body)
+                # 사용 기록 전체를 읽는 명령은 갱신 한 번에 daily 하나만 돈다(weekly·monthly는 daily 합산으로 대신한다).
+                self.assertNotIn('"weekly"', body)
+                self.assertNotIn('"monthly"', body)
+                self.assertNotIn("runCcusageCommand(", body)
         self.assertNotIn("usageLoadFinished", self.main)
         self.assertIn("ccusageToolNotice(installed: $0, outcome: usageLoadOutcome", self.main)
         # 앱이 대시보드에 넘기는 꼬리말은 사용량 꼬리말을 더한 dashboardStaleNotes 하나다.

@@ -113,9 +113,9 @@ struct ModelUsage {
 struct UsageData {
     let today: DailyUsage?
     let weeklyTotalCost: Double   // 최근 7일 롤링 (기존 — 스파크라인 호환)
-    let thisWeekCost: Double      // 이번 주 (native ccusage weekly, 월요일 시작)
+    let thisWeekCost: Double      // 이번 주 (daily 합산, 월요일 시작)
     let thisWeekTokens: Int
-    let thisMonthCost: Double     // 이번 달 (native ccusage monthly, YYYY-MM)
+    let thisMonthCost: Double     // 이번 달 (daily 합산, YYYY-MM)
     let thisMonthTokens: Int
     let allTimeCost: Double      // 누적 비용 ($ALL)
     let allTimeTokens: Int       // 누적 토큰 (BALL)
@@ -1226,13 +1226,17 @@ func ccusageInstalled(home: String = NSHomeDirectory()) -> Bool {
 }
 
 /// npx ccusage <subcommand> --json --offline 을 실행해 stdout JSON Data 반환. 실패 시 nil.
-/// daily/weekly/monthly 공용 — 각 호출은 자기 파이프로 stdout을 받는다.
+/// 각 호출은 자기 파이프로 stdout을 받는다.
 func runCcusageRaw(_ subcommand: String) -> Data? {
     runCcusageCommand(subcommand, timeoutSeconds: ccusageDefaultTimeoutSeconds).successOutput
 }
 
 /// ccusage 한 번의 기본 시간 제한.
 let ccusageDefaultTimeoutSeconds: Double = 60
+
+/// ccusage 정기 갱신 간격. daily 한 번이 사용 기록 전체(수십 GB)를 읽어 십수 초 동안 코어 여러 개를 쓰므로
+/// 15분에 한 번만 돈다. 패널을 열거나 새로 고침을 누르면 그때 바로 다시 읽는다.
+let ccusageRefreshInterval: TimeInterval = 900
 
 /// ccusage stdout 한 번의 크기 상한. 실제 daily JSON은 수백 KB(오래 쓴 기록도 수 MB)라 32MB면 넉넉하다.
 /// 넘으면 오동작(CC_MENUBAR_NPX_BIN 오지정·무한 출력)으로 보고 자식을 그룹째 끊는다. 출력 전량이 메모리에 올라가
@@ -1309,12 +1313,12 @@ func runCcusageCommand(_ subcommand: String, timeoutSeconds: Double,
 /// ccusage daily 한 번의 판정과 그 값. 전체·quick 로더가 같은 판정을 쓴다.
 struct CcusageDailyLoad {
     let outcome: CcusageLoadOutcome
-    /// 실행·해석에 성공했을 때만 있다(weekly·monthly와 합쳐 다시 해석한다).
+    /// 실행·해석에 성공했을 때만 있다.
     let daily: Data?
-    /// daily만으로 만든 값.
+    /// daily로 만든 값(오늘·이번 주·이번 달·누적·모델별 분해 모두 daily에서 합산한다).
     let quick: UsageData?
     let rate: Double
-    /// 판정·해석이 본 "지금". weekly·monthly를 합친 최종 해석도 이 시각을 써야 자정을 넘겨도 같은 날을 본다.
+    /// 판정·해석이 본 "지금".
     let now: Date
 }
 
@@ -1342,7 +1346,9 @@ func loadCcusageDaily(timeoutSeconds: Double, outputLimitBytes: Int = ccusageDef
     // 해석과 오늘 판정이 같은 "오늘"을 보게 한 시각을 함께 넘긴다(자정 경계에서 엇갈리지 않게).
     let now = clock()
     let todayKey = ccusageDayKey(now)
-    let quick = output.flatMap { parseUsageData(daily: $0, weekly: nil, monthly: nil, rate: rate, now: now) }
+    // 주·월·누적도 daily 항목을 합산해 만들므로, 형식이 틀린 항목을 0으로 읽어 정상값처럼 그리지 않게 먼저 가른다.
+    let wellFormed = output.map(ccusageDailyOutputMatchesSchema) ?? false
+    let quick = wellFormed ? output.flatMap { parseUsageData(daily: $0, rate: rate, now: now) } : nil
     // "오늘 읽었다"는 원시 daily에 정확히 오늘 날짜 항목이 있을 때만이다. quick.today는 표시용 값이라
     // (지난 기록만 있으면 0원짜리 오늘) 판정에 쓰지 않는다.
     let hasExactToday = quick == nil ? nil : output.flatMap { ccusageDailyHasEntry($0, period: todayKey) }
@@ -1355,13 +1361,6 @@ func loadCcusageDaily(timeoutSeconds: Double, outputLimitBytes: Int = ccusageDef
     }
     return CcusageDailyLoad(outcome: outcome, daily: outcome.succeeded ? output : nil, quick: quick, rate: rate,
                             now: now)
-}
-
-/// 전체 갱신에서 해석에 넣을 weekly·monthly 출력과 실패한 명령.
-struct CcusageAuxResolution {
-    let weekly: Data?
-    let monthly: Data?
-    let failures: [CcusageAuxFailure]
 }
 
 /// JSON 숫자인가. JSONSerialization은 true/false도 NSNumber로 주므로 불리언은 뺀다.
@@ -1391,16 +1390,19 @@ func ccusageModelBreakdownIsValid(_ entry: [String: Any]) -> Bool {
     }
 }
 
-/// pickPeriod·parseModelBreakdown이 읽는 weekly·monthly 출력 형태인가. 명령별 기간 배열의 각 항목은 명령에 맞는
-/// `period`(주간 YYYY-MM-DD, 월간 YYYY-MM), 0 이상의 `totalCost`, 0 이상 정수 `totalTokens`를 갖고, `modelBreakdowns`가
-/// 있으면 각 줄이 올바라야 한다. `totals`가 있으면 같은 두 값을 가진 객체여야 한다. 형식이 틀린 값을 해석기가 0으로
-/// 읽거나 건너뛰어 정상값처럼 그리지 않게, 여기서 실패로 가른다. 빈 배열은 기간 항목이 없는 정상 경우다.
-func ccusageAuxOutputMatchesSchema(_ data: Data, command: CcusageAuxCommand) -> Bool {
+/// 해석기(parseUsageData)가 읽는 daily 출력 형태인가. `daily` 배열의 각 항목은 실제 있는 날짜의 `period`(YYYY-MM-DD),
+/// 0 이상의 `totalCost`를 갖고, 토큰 네 칸은 있으면 0 이상 정수, `modelBreakdowns`가 있으면 각 줄이 올바라야 한다.
+/// `totals`가 있으면 올바른 `totalCost`·`totalTokens`를 가진 객체여야 한다. 주·월·누적·모델별 분해를 daily 합산으로
+/// 만들므로, 형식이 틀린 값을 해석기가 0으로 읽거나 건너뛰어 정상값처럼 그리지 않게 여기서 실패로 가른다.
+/// 빈 배열은 기록이 없는 정상 경우다.
+func ccusageDailyOutputMatchesSchema(_ data: Data) -> Bool {
     guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-          let entries = object[command.arrayKey] as? [[String: Any]] else { return false }
+          let entries = object["daily"] as? [[String: Any]] else { return false }
+    let tokenKeys = ["inputTokens", "outputTokens", "cacheCreationTokens", "cacheReadTokens"]
     let entriesValid = entries.allSatisfy { entry in
-        guard let period = entry["period"] as? String, command.periodMatches(period),
-              ccusageIsValidCost(entry["totalCost"]), ccusageIsValidTokenCount(entry["totalTokens"]) else { return false }
+        guard let period = entry["period"] as? String, ccusageDayPeriodIsValid(period),
+              ccusageIsValidCost(entry["totalCost"]),
+              tokenKeys.allSatisfy({ entry[$0] == nil || ccusageIsValidTokenCount(entry[$0]) }) else { return false }
         guard let breakdowns = entry["modelBreakdowns"] else { return true }
         guard let rows = breakdowns as? [[String: Any]] else { return false }
         return rows.allSatisfy(ccusageModelBreakdownIsValid)
@@ -1408,35 +1410,9 @@ func ccusageAuxOutputMatchesSchema(_ data: Data, command: CcusageAuxCommand) -> 
     guard entriesValid else { return false }
     guard let totals = object["totals"] else { return true }
     guard let totalsObject = totals as? [String: Any] else { return false }
-    return ccusageIsValidCost(totalsObject["totalCost"]) && ccusageIsValidTokenCount(totalsObject["totalTokens"])
-}
-
-/// weekly·monthly 한 번의 실패 원인. 성공이면 nil. daily와 같은 판정 순서를 쓰고, 해석 실패는 출력이
-/// `ccusageAuxOutputMatchesSchema`를 통과하지 못할 때다.
-func ccusageAuxFailure(_ run: CcusageRun, command: CcusageAuxCommand, timeoutSeconds: Double) -> CcusageFailure? {
-    let matchesSchema = run.successOutput.map { ccusageAuxOutputMatchesSchema($0, command: command) } ?? false
-    let outcome = ccusageLoadOutcome(launched: run.launched, timedOut: run.timedOut, timeoutSeconds: timeoutSeconds,
-                                     exitStatus: run.exitStatus, outputBytes: run.output.count,
-                                     parsedHasToday: matchesSchema ? true : nil, outputTooLarge: run.outputTooLarge)
-    if case .failed(let failure) = outcome { return failure }
-    return nil
-}
-
-/// 전체 갱신의 weekly·monthly 결과를 해석에 넣을 값으로 정한다. 실패한 명령은 이전에 해석에 쓴 출력을 대신 쓰고
-/// (없으면 nil — 해석이 daily 파생값으로 폴백한다), 실패 원인은 부분 실패 꼬리말로 넘긴다.
-func resolveCcusageAux(weekly: CcusageRun, monthly: CcusageRun, previousWeekly: Data?, previousMonthly: Data?,
-                       timeoutSeconds: Double) -> CcusageAuxResolution {
-    var failures: [CcusageAuxFailure] = []
-    func pick(_ run: CcusageRun, _ command: CcusageAuxCommand, previous: Data?) -> Data? {
-        guard let failure = ccusageAuxFailure(run, command: command, timeoutSeconds: timeoutSeconds) else { return run.successOutput }
-        failures.append(CcusageAuxFailure(command: command, failure: failure))
-        print("CCUSAGE-PARTIAL[\(command.label)]: \(failure.label) · \(previous == nil ? "daily 파생값" : "이전 값") 사용")
-        fflush(stdout)
-        return previous
-    }
-    let weeklyData = pick(weekly, .weekly, previous: previousWeekly)
-    let monthlyData = pick(monthly, .monthly, previous: previousMonthly)
-    return CcusageAuxResolution(weekly: weeklyData, monthly: monthlyData, failures: failures)
+    // 합계 칸은 있을 때만 검사한다(기록이 없으면 빈 totals가 올 수 있다). 없는 칸은 해석기가 daily 합으로 채운다.
+    return (totalsObject["totalCost"] == nil || ccusageIsValidCost(totalsObject["totalCost"]))
+        && (totalsObject["totalTokens"] == nil || ccusageIsValidTokenCount(totalsObject["totalTokens"]))
 }
 
 struct IsolatedProcessResult {
@@ -1716,8 +1692,10 @@ private func awaitCapturedGroup(
     return reapChild(childPid).map(finish)
 }
 
-func parseUsageData(daily dailyData: Data, weekly weeklyData: Data?, monthly monthlyData: Data?, rate: Double,
-                    now: Date = Date()) -> UsageData? {
+/// ccusage daily 출력 하나로 화면 값 전부를 만든다. 이번 주(월요일 시작)·이번 달·누적·모델별 분해는 daily 항목을
+/// 합산한다. ccusage weekly·monthly는 같은 기록을 기간만 달리 묶은 값이라 따로 부르지 않는다(한 번에 수십 GB를 읽는
+/// 명령을 세 번 돌리던 것을 한 번으로 줄였다).
+func parseUsageData(daily dailyData: Data, rate: Double, now: Date = Date()) -> UsageData? {
     guard let json = try? JSONSerialization.jsonObject(with: dailyData) as? [String: Any],
           let dailyArray = json["daily"] as? [[String: Any]] else {
         print("CCUSAGE-PARSE-FAIL: JSON 파싱 실패 (data prefix: \(String(data: dailyData.prefix(120), encoding: .utf8) ?? "non-utf8"))")
@@ -1733,7 +1711,7 @@ func parseUsageData(daily dailyData: Data, weekly weeklyData: Data?, monthly mon
     formatter.locale = Locale(identifier: "en_US_POSIX")
     let todayStr = formatter.string(from: now)
 
-    // 이번 달 키 (YYYY-MM) + 이번 주 월요일 키 (YYYY-MM-DD) — ccusage native weekly/monthly period 매칭용
+    // 이번 달 키 (YYYY-MM) + 이번 주 월요일 키 (YYYY-MM-DD) — daily 항목을 이번 주·이번 달로 묶는 기준
     let monthFmt = DateFormatter()
     monthFmt.dateFormat = "yyyy-MM"
     monthFmt.locale = Locale(identifier: "en_US_POSIX")
@@ -1759,41 +1737,12 @@ func parseUsageData(daily dailyData: Data, weekly weeklyData: Data?, monthly mon
         return 0.0
     }
 
-    // ccusage weekly/monthly Data → 지정 period 엔트리(cost/tokens/found) + totals(전체 누적, hasTotals)
-    func pickPeriod(_ data: Data?, key: String, arrayKey: String)
-        -> (cost: Double, tokens: Int, found: Bool, totalsCost: Double, totalsTokens: Int, hasTotals: Bool) {
-        guard let data = data,
-              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let arr = j[arrayKey] as? [[String: Any]] else {
-            return (0, 0, false, 0, 0, false)
-        }
-        var cost = 0.0, tokens = 0, found = false
-        for item in arr where (item["period"] as? String) == key {
-            cost = numDouble(item["totalCost"]); tokens = numInt(item["totalTokens"]); found = true
-        }
-        var tc = 0.0, tt = 0, hasTotals = false
-        if let t = j["totals"] as? [String: Any] {
-            tc = numDouble(t["totalCost"]); tt = numInt(t["totalTokens"]); hasTotals = true
-        }
-        return (cost, tokens, found, tc, tt, hasTotals)
-    }
-
-    // 이번 달 모델별 분해 — monthly 현재 엔트리의 modelBreakdowns 우선, 없으면 daily(이번달) 집계.
+    // 이번 달 모델별 분해 — daily 이번 달 항목들의 modelBreakdowns를 모델 이름으로 합산한다.
     // codex(gpt) 모델 포함 추적.
-    func parseModelBreakdown(_ monthlyData: Data?, monthKey: String) -> [ModelUsage] {
+    func parseModelBreakdown(monthKey: String) -> [ModelUsage] {
         var raw: [[String: Any]] = []
-        if let data = monthlyData,
-           let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let arr = j["monthly"] as? [[String: Any]],
-           let cur = arr.first(where: { ($0["period"] as? String) == monthKey }),
-           let bds = cur["modelBreakdowns"] as? [[String: Any]] {
-            raw = bds
-        } else if let dd = dailyData as Data?,  // 폴백: daily 이번달 엔트리들의 breakdowns
-                  let dj = try? JSONSerialization.jsonObject(with: dd) as? [String: Any],
-                  let darr = dj["daily"] as? [[String: Any]] {
-            for e in darr where (e["period"] as? String)?.hasPrefix(monthKey) == true {
-                if let bds = e["modelBreakdowns"] as? [[String: Any]] { raw.append(contentsOf: bds) }
-            }
+        for e in dailyArray where (e["period"] as? String)?.hasPrefix(monthKey) == true {
+            if let bds = e["modelBreakdowns"] as? [[String: Any]] { raw.append(contentsOf: bds) }
         }
         var acc: [String: (cost: Double, tokens: Int)] = [:]
         for b in raw {
@@ -1852,54 +1801,36 @@ func parseUsageData(daily dailyData: Data, weekly weeklyData: Data?, monthly mon
     let recentDays = Array(days.suffix(7))
     let weeklyTotalCost = recentDays.reduce(0.0) { $0 + $1.totalCost }
 
-    // native weekly/monthly 에서 이번 주/이번 달 정확 집계
-    let weeklyPick = pickPeriod(weeklyData, key: thisMondayKey, arrayKey: CcusageAuxCommand.weekly.arrayKey)
-    let monthlyPick = pickPeriod(monthlyData, key: thisMonthKey, arrayKey: CcusageAuxCommand.monthly.arrayKey)
-
     // 이번 달 모델별 분해 (codex 포함)
-    let modelBreakdown = parseModelBreakdown(monthlyData, monthKey: thisMonthKey)
+    let modelBreakdown = parseModelBreakdown(monthKey: thisMonthKey)
 
     func dailyTokens(_ d: DailyUsage) -> Int {
         d.inputTokens + d.cacheCreationTokens + d.cacheReadTokens + d.outputTokens
     }
 
-    // 이번 주 — native 우선, 없으면 daily 파생(월요일 이후 합)
-    let thisWeekCost: Double
-    let thisWeekTokens: Int
-    if weeklyPick.found {
-        thisWeekCost = weeklyPick.cost
-        thisWeekTokens = weeklyPick.tokens
-    } else {
-        let wd = days.filter { $0.period >= thisMondayKey && $0.period <= todayStr }
-        thisWeekCost = wd.reduce(0.0) { $0 + $1.totalCost }
-        thisWeekTokens = wd.reduce(0) { $0 + dailyTokens($1) }
-    }
+    // 이번 주 — 월요일부터 오늘까지의 daily 합
+    let wd = days.filter { $0.period >= thisMondayKey && $0.period <= todayStr }
+    let thisWeekCost = wd.reduce(0.0) { $0 + $1.totalCost }
+    let thisWeekTokens = wd.reduce(0) { $0 + dailyTokens($1) }
 
-    // 이번 달 — native 우선, 없으면 daily 파생(YYYY-MM 합)
-    let thisMonthCost: Double
-    let thisMonthTokens: Int
-    if monthlyPick.found {
-        thisMonthCost = monthlyPick.cost
-        thisMonthTokens = monthlyPick.tokens
-    } else {
-        let md = days.filter { $0.period.hasPrefix(thisMonthKey) }
-        thisMonthCost = md.reduce(0.0) { $0 + $1.totalCost }
-        thisMonthTokens = md.reduce(0) { $0 + dailyTokens($1) }
-    }
+    // 이번 달 — YYYY-MM이 같은 daily 합
+    let md = days.filter { $0.period.hasPrefix(thisMonthKey) }
+    let thisMonthCost = md.reduce(0.0) { $0 + $1.totalCost }
+    let thisMonthTokens = md.reduce(0) { $0 + dailyTokens($1) }
 
-    // 누적 — monthly totals(전체 기간, 정확) 우선 → daily totals 블록 → days 합산.
-    // hasTotals(블록 존재)로 판정 — totalsCost==0(사용액 0)이어도 블록이 있으면 정상값.
+    // 누적 — daily totals 블록(전체 기간)의 칸 우선 → 그 칸이 없으면 days 합산.
+    // 칸 존재로 판정 — totalCost==0(사용액 0)이어도 칸이 있으면 정상값. 빈 totals({})를 0으로 읽지 않는다.
     let totalsObj = json["totals"] as? [String: Any]
     let allTimeCost: Double
     let allTimeTokens: Int
-    if monthlyPick.hasTotals {
-        allTimeCost = monthlyPick.totalsCost
-        allTimeTokens = monthlyPick.totalsTokens
-    } else if let t = totalsObj {
-        allTimeCost = numDouble(t["totalCost"])
-        allTimeTokens = numInt(t["totalTokens"])
+    if let cost = totalsObj?["totalCost"] {
+        allTimeCost = numDouble(cost)
     } else {
         allTimeCost = days.reduce(0.0) { $0 + $1.totalCost }
+    }
+    if let tokens = totalsObj?["totalTokens"] {
+        allTimeTokens = numInt(tokens)
+    } else {
         allTimeTokens = days.reduce(0) { $0 + dailyTokens($1) }
     }
 
@@ -5088,7 +5019,7 @@ func teamClaudeTerminalCommand(
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem?
-    var dataTimer: Timer?       // ccusage 갱신 (60초)
+    var dataTimer: Timer?       // ccusage 갱신 (ccusageRefreshInterval, 15분)
     var statusTimer: Timer?     // TeamClaude/Codex 상태 갱신 (10초)
     var codexScanTimer: Timer?  // Codex 세션 코퍼스 스캔 (60초, 디스크 작업)
     var rollTimer: Timer?       // 정보 롤링 + 펄스 (1초)
@@ -5108,11 +5039,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var ccusageInstalledState: Bool?
     /// 마지막으로 끝난 ccusage daily 판정. nil이면 아직 한 번도 끝나지 않았다.
     var usageLoadOutcome: CcusageLoadOutcome?
-    /// 마지막 전체 갱신에서 daily는 읽었는데 실패한 weekly·monthly. 다음 전체 갱신이 다시 정한다.
-    var usagePartialFailures: [CcusageAuxFailure] = []
-    /// 마지막으로 해석에 쓴 weekly·monthly 출력. 다음 전체 갱신에서 그 명령이 실패하면 이 값을 대신 쓴다.
-    var lastCcusageWeeklyData: Data?
-    var lastCcusageMonthlyData: Data?
     /// ccusage 한 번의 시간 제한. 운영은 기본값, 테스트는 짧게 줄인다.
     var ccusageTimeoutSeconds = ccusageDefaultTimeoutSeconds
     /// ccusage 해석이 볼 "지금". 운영은 실제 시각, 테스트는 자정 경계를 넘기는 시계로 바꾼다.
@@ -5338,8 +5264,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 대시보드에 넘기는 꼬리말. CLI 레인(laneStaleNotes)에 사용량 갱신 실패(이전 값 표시 중)를 더한다.
     var dashboardStaleNotes: [String: String] {
         var notes = laneStaleNotes
-        notes["usage"] = ccusageStaleNote(outcome: usageLoadOutcome, hasData: currentData?.today != nil,
-                                          partial: usagePartialFailures)
+        notes["usage"] = ccusageStaleNote(outcome: usageLoadOutcome, hasData: currentData?.today != nil)
         return notes
     }
 
@@ -5477,8 +5402,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let t = codexScanTimer { RunLoop.main.add(t, forMode: .common) }
 
-        // 5분마다 ccusage 갱신
-        dataTimer = Timer.scheduledTimer(withTimeInterval: 300.0, repeats: true) { [weak self] _ in
+        // 15분마다 ccusage 갱신
+        dataTimer = Timer.scheduledTimer(withTimeInterval: ccusageRefreshInterval, repeats: true) { [weak self] _ in
             self?.loadUsageInBackground()
         }
         if let t = dataTimer { RunLoop.main.add(t, forMode: .common) }
@@ -6431,8 +6356,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let timeout = ccusageTimeoutSeconds
         let outputLimit = ccusageOutputLimitBytes
         let clock = ccusageClock
-        let previousWeekly = lastCcusageWeeklyData
-        let previousMonthly = lastCcusageMonthlyData
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard ccusageInstalled() else {
                 DispatchQueue.main.async {
@@ -6446,8 +6369,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             // 실행 실패·시간 초과·해석 실패는 "데이터 없음"이 아니다. 판정을 그대로 남긴다(이전 값은 지우지 않는다).
+            // daily 한 번으로 오늘·이번 주·이번 달·누적·모델별 분해를 모두 만든다(weekly·monthly는 부르지 않는다).
             let daily = loadCcusageDaily(timeoutSeconds: timeout, outputLimitBytes: outputLimit, clock: clock)
-            guard let dailyData = daily.daily else {
+            guard daily.daily != nil else {
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     self.isFetching = false
@@ -6459,26 +6383,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
 
-            let rate = daily.rate
-            if let quickData = daily.quick {
-                print("CCUSAGE-QUICK: daily 반영 today=\(quickData.today?.period ?? "nil") cost=\(quickData.today?.totalCost ?? -1)")
-                fflush(stdout)
-                DispatchQueue.main.async {
-                    self?.currentData = quickData
-                    self?.scheduleDashboardRefresh(reason: "loadUsageInBackground")
-                    self?.updateTitle()
-                }
-            }
-
-            // weekly·monthly 실패는 조용히 daily 파생값으로 바꾸지 않는다. 이전 값을 두고 부분 실패로 표시한다.
-            let aux = resolveCcusageAux(
-                weekly: runCcusageCommand("weekly", timeoutSeconds: timeout, outputLimitBytes: outputLimit),
-                monthly: runCcusageCommand("monthly", timeoutSeconds: timeout, outputLimitBytes: outputLimit),
-                previousWeekly: previousWeekly, previousMonthly: previousMonthly, timeoutSeconds: timeout)
-            // weekly·monthly가 자정을 넘겨도 판정과 같은 날을 본다(기본값 Date()를 쓰면 오늘이 새 날의 0원으로 덮인다).
-            let data = parseUsageData(daily: dailyData, weekly: aux.weekly, monthly: aux.monthly, rate: rate,
-                                      now: daily.now)
-            print("CCUSAGE-FULL: today=\(data?.today?.period ?? "nil") cost=\(data?.today?.totalCost ?? -1) thisMonth=\(data?.thisMonthCost ?? -1) rate=\(rate)")
+            let data = daily.quick
+            print("CCUSAGE-FULL: today=\(data?.today?.period ?? "nil") cost=\(data?.today?.totalCost ?? -1) thisWeek=\(data?.thisWeekCost ?? -1) thisMonth=\(data?.thisMonthCost ?? -1) allTime=\(data?.allTimeCost ?? -1) rate=\(daily.rate)")
             fflush(stdout)
 
             DispatchQueue.main.async {
@@ -6486,9 +6392,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.isFetching = false
                 self.ccusageInstalledState = true
                 self.usageLoadOutcome = daily.outcome
-                self.usagePartialFailures = aux.failures
-                self.lastCcusageWeeklyData = aux.weekly
-                self.lastCcusageMonthlyData = aux.monthly
                 self.lastFullUsageCompletedAt = Date()
                 if let data = data {
                     var finalData = data

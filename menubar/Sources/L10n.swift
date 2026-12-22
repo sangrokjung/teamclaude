@@ -540,11 +540,6 @@ enum L10n {
     static var ccusageFailEmpty: String { t("빈 출력", "empty output") }
     static var ccusageFailUnparsable: String { t("출력 해석 실패", "unreadable output") }
     static var ccusageFailTooLarge: String { t("출력 크기 상한 초과", "output size limit exceeded") }
-    static var ccusageWeekly: String { t("주간", "weekly") }
-    static var ccusageMonthly: String { t("월간", "monthly") }
-    static func ccusagePartialNote(_ body: String) -> String {
-        t("일부 갱신 실패(\(body)) · 일별만 최신", "partial refresh failed (\(body)) · only daily is current")
-    }
     static var ccusageNoTodayUsage: String { t("오늘 사용 기록 없음", "no usage recorded today") }
     static func ccusageStaleFailed(_ cause: String) -> String { t("갱신 실패(\(cause)) · 이전 값", "refresh failed (\(cause)) · previous values") }
     static var noticeCollectorHeadline: String { t("수집기 미설치(선택 기능)", "Collector not installed (optional)") }
