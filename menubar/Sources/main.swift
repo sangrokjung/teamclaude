@@ -91,6 +91,8 @@ struct DailyUsage {
     let cacheCreationTokens: Int
     let cacheReadTokens: Int
     let outputTokens: Int
+    /// 그날 전체 토큰. ccusage가 낸 `totalTokens` 칸을 그대로 쓴다(네 칸 합보다 큰 날이 있다). 칸이 없으면 네 칸 합.
+    let totalTokens: Int
     let models: [String]
 }
 
@@ -1398,7 +1400,7 @@ func ccusageModelBreakdownIsValid(_ entry: [String: Any]) -> Bool {
 func ccusageDailyOutputMatchesSchema(_ data: Data) -> Bool {
     guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
           let entries = object["daily"] as? [[String: Any]] else { return false }
-    let tokenKeys = ["inputTokens", "outputTokens", "cacheCreationTokens", "cacheReadTokens"]
+    let tokenKeys = ["inputTokens", "outputTokens", "cacheCreationTokens", "cacheReadTokens", "totalTokens"]
     let entriesValid = entries.allSatisfy { entry in
         guard let period = entry["period"] as? String, ccusageDayPeriodIsValid(period),
               ccusageIsValidCost(entry["totalCost"]),
@@ -1767,6 +1769,9 @@ func parseUsageData(daily dailyData: Data, rate: Double, now: Date = Date()) -> 
         let cacheCreationTokens = numInt(item["cacheCreationTokens"])
         let cacheReadTokens = numInt(item["cacheReadTokens"])
         let outputTokens = numInt(item["outputTokens"])
+        // 주·월·누적 토큰은 그날의 totalTokens 칸으로 더한다. ccusage weekly·monthly가 내던 값과 같아지는 쪽이다.
+        let totalTokens = item["totalTokens"].map { numInt($0) }
+            ?? (inputTokens + cacheCreationTokens + cacheReadTokens + outputTokens)
 
         var models: [String] = []
         if let breakdowns = item["modelBreakdowns"] as? [[String: Any]] {
@@ -1786,6 +1791,7 @@ func parseUsageData(daily dailyData: Data, rate: Double, now: Date = Date()) -> 
             cacheCreationTokens: cacheCreationTokens,
             cacheReadTokens: cacheReadTokens,
             outputTokens: outputTokens,
+            totalTokens: totalTokens,
             models: models
         ))
     }
@@ -1795,7 +1801,7 @@ func parseUsageData(daily dailyData: Data, rate: Double, now: Date = Date()) -> 
     // 그때는 0원짜리 오늘을 두어 주·월·누적 같은 지난 기록 표시는 유지한다. 기록이 아예 없으면 nil(데이터 없음).
     let today = days.first(where: { $0.period == todayStr })
         ?? (days.isEmpty ? nil : DailyUsage(period: todayStr, totalCost: 0, inputTokens: 0, cacheCreationTokens: 0,
-                                            cacheReadTokens: 0, outputTokens: 0, models: []))
+                                            cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, models: []))
 
     // 주간 비용: 최근 7일
     let recentDays = Array(days.suffix(7))
@@ -1804,19 +1810,15 @@ func parseUsageData(daily dailyData: Data, rate: Double, now: Date = Date()) -> 
     // 이번 달 모델별 분해 (codex 포함)
     let modelBreakdown = parseModelBreakdown(monthKey: thisMonthKey)
 
-    func dailyTokens(_ d: DailyUsage) -> Int {
-        d.inputTokens + d.cacheCreationTokens + d.cacheReadTokens + d.outputTokens
-    }
-
     // 이번 주 — 월요일부터 오늘까지의 daily 합
     let wd = days.filter { $0.period >= thisMondayKey && $0.period <= todayStr }
     let thisWeekCost = wd.reduce(0.0) { $0 + $1.totalCost }
-    let thisWeekTokens = wd.reduce(0) { $0 + dailyTokens($1) }
+    let thisWeekTokens = wd.reduce(0) { $0 + $1.totalTokens }
 
     // 이번 달 — YYYY-MM이 같은 daily 합
     let md = days.filter { $0.period.hasPrefix(thisMonthKey) }
     let thisMonthCost = md.reduce(0.0) { $0 + $1.totalCost }
-    let thisMonthTokens = md.reduce(0) { $0 + dailyTokens($1) }
+    let thisMonthTokens = md.reduce(0) { $0 + $1.totalTokens }
 
     // 누적 — daily totals 블록(전체 기간)의 칸 우선 → 그 칸이 없으면 days 합산.
     // 칸 존재로 판정 — totalCost==0(사용액 0)이어도 칸이 있으면 정상값. 빈 totals({})를 0으로 읽지 않는다.
@@ -1831,7 +1833,7 @@ func parseUsageData(daily dailyData: Data, rate: Double, now: Date = Date()) -> 
     if let tokens = totalsObj?["totalTokens"] {
         allTimeTokens = numInt(tokens)
     } else {
-        allTimeTokens = days.reduce(0) { $0 + dailyTokens($1) }
+        allTimeTokens = days.reduce(0) { $0 + $1.totalTokens }
     }
 
     // 스파크라인/차트용 일별 비용 배열 (과거→오늘 순)

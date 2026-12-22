@@ -54,6 +54,7 @@ case "$mode" in
     echo $! > "$dir/orphan.pid"
     exit 0 ;;
   multiday) cat "$dir/multiday.json" ;;
+  multidaynototals) cat "$dir/multiday-nototals.json" ;;
   badcost) cat "$dir/badcost.json" ;;
   racefull|racequick)
     # 겹친 두 갱신의 완료 순서를 고정한다. 첫 호출(먼저 시작)은 옛 값, 둘째 호출(나중에 시작)은 새 값을 낸다.
@@ -113,7 +114,9 @@ class UsageLoadOutcomeTests(unittest.TestCase):
             def entry(day, cost, tokens, models):
                 return {"period": day.isoformat(), "totalCost": cost, "inputTokens": tokens[0],
                         "outputTokens": tokens[1], "cacheCreationTokens": tokens[2], "cacheReadTokens": tokens[3],
-                        "totalTokens": sum(tokens), "modelsUsed": [name for name, _ in models],
+                        # 실제 ccusage의 totalTokens는 네 칸 합보다 클 수 있다(2026-12-22 실측 253일 중 74일).
+                        # 주·월 토큰은 이 칸을 더해야 weekly·monthly 직접 값과 같다.
+                        "totalTokens": sum(tokens) + 7, "modelsUsed": [name for name, _ in models],
                         "modelBreakdowns": [{"modelName": name, "cost": part, "inputTokens": tokens[0],
                                              "outputTokens": 0, "cacheCreationTokens": 0, "cacheReadTokens": 0}
                                             for name, part in models]}
@@ -132,6 +135,8 @@ class UsageLoadOutcomeTests(unittest.TestCase):
                 "totals": {"totalCost": sum(d["totalCost"] for d in days),
                            "totalTokens": sum(d["totalTokens"] for d in days)},
             }))
+            # 합계 블록이 아예 없는 출력. 누적은 날짜별 값의 합이어야 한다.
+            (fake / "multiday-nototals.json").write_text(json.dumps({"daily": days}))
             in_week = [d for d in days if monday.isoformat() <= d["period"] <= this_day.isoformat()]
             in_month = [d for d in days if d["period"].startswith(this_day.strftime("%Y-%m"))]
             by_model = {}

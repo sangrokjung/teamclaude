@@ -515,6 +515,18 @@ extension UsageLoadOutcomeTests {
         precondition(near(delegate.currentData?.thisMonthCost, expected.monthCost)
                      && near(delegate.currentData?.thisWeekCost, expected.weekCost), "quick 값이 전체 갱신과 다르다")
 
+        // 합계 블록이 없는 출력이면 누적은 날짜별 값의 합이다(0으로 읽지 않는다).
+        setMode("multidaynototals")
+        delegate.currentData = nil
+        runFull(delegate)
+        precondition(delegate.usageLoadOutcome == .loaded, "합계 없는 출력 판정: \(String(describing: delegate.usageLoadOutcome))")
+        precondition(near(delegate.currentData?.allTimeCost, expected.allTimeCost),
+                     "합계 없는 출력의 누적 비용: \(delegate.currentData?.allTimeCost ?? -1)")
+        precondition(delegate.currentData?.allTimeTokens == expected.allTimeTokens,
+                     "합계 없는 출력의 누적 토큰: \(delegate.currentData?.allTimeTokens ?? -1)")
+        precondition(delegate.currentData?.thisMonthTokens == expected.monthTokens,
+                     "합계 없는 출력의 이번 달 토큰: \(delegate.currentData?.thisMonthTokens ?? -1)")
+
         // 정기 갱신은 15분에 한 번이다(예전 5분).
         precondition(ccusageRefreshInterval >= 900, "정기 갱신 간격: \(ccusageRefreshInterval)")
         delegate.ccusageTimeoutSeconds = 1
