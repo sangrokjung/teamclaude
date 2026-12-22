@@ -465,6 +465,93 @@ test('on: warm-up keeps affinity, and so the pin, off', async () => {
   assert.equal(pins.length, 0);
 });
 
+// Accounts 0 and 1 measured, 2 not yet (a quota window just rolled over).
+function fleetWarming(pin = {}) {
+  const am = new AccountManager(makeAccounts(3), 0.98, 0, 1);
+  const now = Date.now();
+  for (const i of [0, 1]) am.updateQuota(i, {
+    'anthropic-ratelimit-unified-5h-utilization': '0.1',
+    'anthropic-ratelimit-unified-5h-reset': String(Math.floor((now + HOUR) / 1000)),
+  });
+  am.pinLarge = { mode: 'on', minTokens: 100_000, maxWaitMs: 60_000, warmup: true, ...pin };
+  const pins = [];
+  am.onPin = r => pins.push(r);
+  return { am, pins };
+}
+
+test('on+warmup: a big conversation keeps its free home while another account is measured', async () => {
+  const { am } = fleetWarming();
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  am._affinity.set(key, am.accounts[1]);
+  const got = await acquire(am, key);
+  assert.equal(got.account, am.accounts[1]);
+  assert.equal(got.via, 'home');
+  assert.equal(am.accounts[2]._warmupTries || 0, 0, 'it does not spend a measuring turn');
+});
+
+test('on+warmup: a big conversation waits for its capped home during warm-up', async () => {
+  const { am, pins } = fleetWarming();
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  const home = capHome(am, key);
+  const waiting = acquire(am, key);
+  assert.equal(await settledWithin(waiting), PENDING);
+  am.releaseAccount(home);
+  const got = await waiting;
+  assert.equal(got.account, home);
+  assert.equal(got.via, 'pinned');
+  assert.equal(pins[0].outcome, 'home');
+});
+
+test('on+warmup: small, unknown-size and new conversations still measure the new account', async () => {
+  const cases = { small: 5_000, unknown: null };
+  for (const [name, tokens] of Object.entries(cases)) {
+    const { am } = fleetWarming();
+    const key = {};
+    if (tokens) am.notePromptTokens(key, tokens);
+    am._affinity.set(key, am.accounts[1]);
+    const got = await acquire(am, key);
+    assert.equal(got.account, am.accounts[2], name);
+    assert.equal(got.via, 'bypass', name);
+  }
+  const { am } = fleetWarming();
+  assert.equal((await acquire(am, {})).account, am.accounts[2], 'new conversation');
+});
+
+test('on+warmup: a big conversation without a usable home goes through warm-up', async () => {
+  const { am, pins } = fleetWarming();
+  const key = {};
+  am.notePromptTokens(key, 150_000);
+  am._affinity.set(key, am.accounts[1]);
+  am.setEnabled(am.accounts[1], false);
+  const got = await settledWithin(acquire(am, key));
+  assert.notEqual(got, PENDING);
+  assert.equal(got.account, am.accounts[2]);
+  assert.equal(got.via, 'rehome');
+  assert.equal(pins.length, 0);
+});
+
+test('warmup switch off (default) or mode shadow leaves warm-up routing as before', async () => {
+  for (const pin of [{ warmup: false }, { warmup: undefined }, { mode: 'shadow' }, { mode: 'off' }]) {
+    const { am } = fleetWarming(pin);
+    const key = {};
+    am._promptTokens.set(key, 150_000);
+    am._affinity.set(key, am.accounts[1]);
+    const got = await acquire(am, key);
+    assert.equal(got.account, am.accounts[2], JSON.stringify(pin));
+    assert.equal(got.via, 'bypass', JSON.stringify(pin));
+  }
+});
+
+test('resolveLargeConversationPin: warmup is on only for a literal true', async () => {
+  const { resolveLargeConversationPin } = await import('../src/large-conversation-pin.js');
+  assert.equal(resolveLargeConversationPin({ mode: 'on', warmup: true }).warmup, true);
+  for (const v of [undefined, false, 'true', 1, null]) {
+    assert.equal(resolveLargeConversationPin({ mode: 'on', warmup: v }).warmup, false, String(v));
+  }
+});
+
 test('on: a home disabled, removed or out of quota mid-wait hands the request to normal selection', async () => {
   const spoilers = {
     disabled: am => am.setEnabled(am.accounts[0], false),
