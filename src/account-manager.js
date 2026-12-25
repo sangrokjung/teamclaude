@@ -356,13 +356,16 @@ export class AccountManager {
     this.pinLarge = { mode: 'off', minTokens: 100_000, maxWaitMs: 60_000 };
     this.onPinShadow = null;              // (record) => void, set by the server
     this.onPin = null;                    // (pin wait) => void, set by the server
-    this._promptTokens = new WeakMap();   // affinity key → last prompt size
+    this._promptTokens = new WeakMap();   // affinity key → prompt size (small bodies never lower it)
     this._pinShadowQueues = new Map();    // home account → pending records
   }
 
-  /** Remember the last observed prompt size (tokens) of an affinity key. */
-  notePromptTokens(affinityKey, tokens) {
-    notePromptTokens(this, affinityKey, tokens);
+  /**
+   * Remember the prompt size (tokens) a response reported for an affinity key;
+   * `bodyBytes` is that request's body size (null = unknown).
+   */
+  notePromptTokens(affinityKey, tokens, bodyBytes = null) {
+    notePromptTokens(this, affinityKey, tokens, bodyBytes);
   }
 
   /** Shadow mode: a spill off a capped home — time how long until the home frees a slot. */
@@ -913,7 +916,8 @@ export class AccountManager {
   /**
    * acquireAccount plus how the account was chosen (route log). Returns a new
    * `{ account, via }`; the route record it fills is created here, so no
-   * caller-owned object is mutated.
+   * caller-owned object is mutated. `bodyBytes` is the request body's size
+   * (null = unknown), read only by the large-conversation pin.
    */
   async acquireAccountRouted(
     exclude = null,
@@ -923,19 +927,21 @@ export class AccountManager {
     model = null,
     preferredAccountUuid = null,
     creditScope = exclude,
+    bodyBytes = null,
   ) {
     const route = { via: null };
     const account = await this._acquire(
-      exclude, timeoutMs, signal, affinityKey, model, preferredAccountUuid, creditScope, route);
+      exclude, timeoutMs, signal, affinityKey, model, preferredAccountUuid, creditScope, route, bodyBytes);
     return { account, via: account ? route.via : null };
   }
 
   /** acquireAccount body; `route` (manager-created, or null) receives the routing reason. */
-  async _acquire(exclude, timeoutMs, signal, affinityKey, model, preferredAccountUuid, creditScope, route) {
+  async _acquire(exclude, timeoutMs, signal, affinityKey, model, preferredAccountUuid, creditScope, route, bodyBytes = null) {
     if (signal?.aborted) return null;
     // Large-conversation pin 'on': a big conversation whose home is merely at
-    // its cap waits (up to maxWaitMs) for that home instead of spilling.
-    const pin = pinWaitTarget(this, { exclude, affinityKey, model, preferredAccountUuid, creditScope });
+    // its cap waits (up to maxWaitMs) for that home instead of spilling. A
+    // request with a small body (a side request on that key) does not.
+    const pin = pinWaitTarget(this, { exclude, affinityKey, model, preferredAccountUuid, creditScope, bodyBytes });
     if (pin) {
       if (!this.isQueueFull()) {
         return enqueuePinWaiter(this, pin, { exclude, timeoutMs, signal, affinityKey, model, creditScope, route });
