@@ -14,7 +14,7 @@ Intent: [docs/intents/2026-12-09-large-conversation-pin.md](../intents/2026-12-0
 ## 변경
 
 - 설정 `largeConversationPin.warmup`(기본 `false`, 글자 그대로 `true`일 때만 켜짐). 모드 `on`에서만 읽는다.
-- 켜면, 직전 프롬프트가 `minTokens` 이상인 대화는 다른 계정을 재는 중에도 친화를 적용한다. home에 자리가 있으면 home으로 가고(`via=home`), 동시 한도면 2단계와 같이 기다린다(`via=pinned`).
+- 켜면, 직전 프롬프트가 `minTokens` 이상인 대화는 다른 계정을 재는 중에도 친화를 적용한다(2026-12-25 변경: 크기는 "기억한 크기"다. [2026-12-25-large-conversation-pin-size-memory.md](2026-12-25-large-conversation-pin-size-memory.md)). home에 자리가 있으면 home으로 가고(`via=home`), 동시 한도면 2단계와 같이 기다린다(`via=pinned`).
 - home을 쓸 수 있는지 보는 조건(등록·측정됨·사용 가능·회피 아님·제외 아님)은 그대로다. home을 못 쓰면 종전대로 재는 중인 계정으로 간다(이때 `via`는 `bypass` 대신 `rehome`).
 - 작은 대화, 크기를 모르는 대화, 새 대화, `/byok` 요청은 종전 그대로다. 그래서 새 계정을 재는 일은 이들과 능동 측정(`activeWarmup`)이 계속 맡는다.
 

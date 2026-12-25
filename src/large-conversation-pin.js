@@ -7,6 +7,10 @@
 //  - stage 2, mode 'on': a big conversation actually waits (bounded) for a free
 //    slot on its home (docs/specs/2026-12-11-large-conversation-pin-on.md).
 //
+// "Big" is the prompt size the conversation's responses reported; a request
+// with a small body neither lowers that size nor waits itself
+// (docs/specs/2026-12-25-large-conversation-pin-size-memory.md).
+//
 // State lives on the AccountManager (`pinLarge`, `onPin`, `onPinShadow`,
 // `_promptTokens`, `_pinShadowQueues`); these functions hold the logic so the
 // manager only delegates. No proxy state, no I/O: lines are formatted by the
@@ -25,6 +29,12 @@ export const PIN_SHADOW_MAX_PER_HOME = 1000;
 // the changes that do not drain it (removal, quota exhaustion, steer-away).
 // 단순화: 주기 재확인 → 필요하면 removeAccount/updateQuota 이벤트 훅으로.
 export const PIN_RECHECK_MS = 250;
+// A request body with fewer bytes than this per `minTokens` token cannot carry
+// a big prompt. Measured on this host: prompts of 100k+ tokens ran at 2 bytes a
+// token or more, and the side requests Claude Code sends on a conversation's
+// key (no cache, at most ~26k tokens) stayed well under the resulting bound.
+// See docs/specs/2026-12-25-large-conversation-pin-size-memory.md.
+export const MIN_BODY_BYTES_PER_TOKEN = 1.5;
 
 /**
  * Effective large-conversation pin settings: mode 'off' | 'shadow' | 'on'
@@ -50,10 +60,24 @@ function isObjectKey(key) {
   return key != null && (typeof key === 'object' || typeof key === 'function');
 }
 
-/** Remember the last observed prompt size (tokens) of an affinity key. */
-export function notePromptTokens(am, affinityKey, tokens) {
+/**
+ * Is this request's body (`bodyBytes`, its byte length) too small to carry a
+ * prompt of `minTokens` tokens? An unknown size (null / undefined) is not small.
+ */
+function isSmallBody(am, bodyBytes) {
+  return bodyBytes != null && bodyBytes < am.pinLarge.minTokens * MIN_BODY_BYTES_PER_TOKEN;
+}
+
+/**
+ * Remember the prompt size (tokens) a response reported for an affinity key.
+ * The last response wins, except that a request with a small body never lowers
+ * the size: side requests share the conversation's key, and their few tokens
+ * say nothing about the conversation.
+ */
+export function notePromptTokens(am, affinityKey, tokens, bodyBytes = null) {
   if (am.pinLarge.mode === 'off' || !isObjectKey(affinityKey)) return;
   if (!(Number.isFinite(tokens) && tokens > 0)) return;
+  if (isSmallBody(am, bodyBytes) && tokens < am._promptTokens.get(affinityKey)) return;
   am._promptTokens.set(affinityKey, tokens);
 }
 
@@ -162,13 +186,13 @@ function homeCanServe(am, home, model, exclude, creditScope) {
 
 /**
  * The home a request should wait for in mode 'on', with the conversation's
- * size, or null when it must not wait (affinity off — non-object key, byok,
- * warm-up — a preferred account, no / unusable home, a home with a free slot,
- * or a conversation below `minTokens` or of unknown size). Queue depth is the
- * caller's check.
+ * remembered size, or null when it must not wait (affinity off — non-object
+ * key, byok, warm-up — a preferred account, a request with a small body, no /
+ * unusable home, a home with a free slot, or a conversation below `minTokens`
+ * or of unknown size). Queue depth is the caller's check.
  */
-export function pinWaitTarget(am, { exclude, affinityKey, model, preferredAccountUuid, creditScope }) {
-  if (am.pinLarge.mode !== 'on' || preferredAccountUuid != null) return null;
+export function pinWaitTarget(am, { exclude, affinityKey, model, preferredAccountUuid, creditScope, bodyBytes = null }) {
+  if (am.pinLarge.mode !== 'on' || preferredAccountUuid != null || isSmallBody(am, bodyBytes)) return null;
   const affOk = isObjectKey(affinityKey);
   if (!am._affinityApplies(affOk, model, creditScope, affinityKey)) return null;
   const home = am._affinity.get(affinityKey);
