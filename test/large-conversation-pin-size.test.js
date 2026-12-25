@@ -16,10 +16,10 @@ delete process.env.TEAMCLAUDE_PIN_LARGE;
 // Claude Code sends small side requests (no cache, 1k to 26k tokens) on the SAME
 // affinity key as the conversation. Their usage must not shrink the remembered
 // size, and they must not wait for the home themselves. The request body's byte
-// length tells them apart: a body under minTokens × 1.5 bytes cannot carry a
-// prompt of minTokens tokens.
+// length tells them apart: a body under minTokens × 1.5 bytes almost never
+// carries a prompt of minTokens tokens (the spec names the exceptions).
 
-const BIG_BODY = 450_000; // bytes; a prompt of 100k tokens or more measured at 200 kB or more
+const BIG_BODY = 450_000; // bytes; prompts of 100k tokens or more were estimated at about 200 kB or more
 const SIDE_BODY = 5_000;
 
 function acquireSized(am, key, bodyBytes) {
@@ -102,6 +102,8 @@ test('size memory: a small body can raise it but not lower it; a body at the bou
   assert.equal(size(), 5_000, 'the first value is taken as it is');
   am.notePromptTokens(key, 9_000, 30_000);
   assert.equal(size(), 9_000, 'a small body raises it');
+  am.notePromptTokens(key, 1_400, 5_000);
+  assert.equal(size(), 9_000, 'and does not lower it, whether or not the size is under minTokens');
   am.notePromptTokens(key, 900_000, 2_700_000);
   assert.equal(size(), 900_000);
   am.notePromptTokens(key, 1_400, 5_000);
@@ -161,6 +163,7 @@ const imageBlock = bytes => ({ type: 'image', source: { type: 'base64', media_ty
 const BIG = { body: sizedBody(600_000), tokens: 200_000 };
 const SIDE = { body: sizedBody(5_000), tokens: 1_400 };
 // The largest side request seen on a key that had been big (production, two days): 25.9k tokens.
+// Its body bytes were not recorded; 110 kB is this fixture's assumption.
 const SIDE_MAX = { body: sizedBody(110_000), tokens: 25_900 };
 
 const routeLines = lines => lines.filter(l => l.includes('[TeamClaude] Route '));
@@ -285,9 +288,19 @@ test('server on: a conversation shrunk below the bound stops waiting at once; ab
   assert.equal((await sizedScenario([BIG, above], above)).waited, false, 'that response lowers the remembered size');
 });
 
-test('server on: a dense big conversation (2.05 bytes a token) waits', async () => {
+test('server on: a dense big conversation (2.06 bytes a token) waits', async () => {
   const dense = { body: sizedBody(210_000), tokens: 102_000 };
   assert.equal((await sizedScenario([dense], dense)).waited, true);
+});
+
+test('server on: the body is sized in bytes as sent, multi-byte text and image data included', async () => {
+  // Korean text is 3 bytes a character in UTF-8: under the bound in characters, over it in bytes.
+  const korean = { body: sizedBody(0, [{ type: 'text', text: '가'.repeat(60_000) }]), tokens: 110_000 };
+  assert.ok(korean.body.length < 150_000 && Buffer.byteLength(korean.body) >= 150_000, 'fixture: small in characters, big in bytes');
+  assert.equal((await sizedScenario([korean], korean)).waited, true, 'a count of characters would call it small');
+  // Little text, and only the image data takes the body over the bound.
+  const mostlyImage = { body: sizedBody(1_000, [imageBlock(200_000)]), tokens: 110_000 };
+  assert.equal((await sizedScenario([mostlyImage], mostlyImage)).waited, true, 'leaving the image data out would call it small');
 });
 
 test('server on: image bytes neither make a small conversation big nor hide a big one behind a side request', async () => {

@@ -29,10 +29,12 @@ export const PIN_SHADOW_MAX_PER_HOME = 1000;
 // the changes that do not drain it (removal, quota exhaustion, steer-away).
 // 단순화: 주기 재확인 → 필요하면 removeAccount/updateQuota 이벤트 훅으로.
 export const PIN_RECHECK_MS = 250;
-// A request body with fewer bytes than this per `minTokens` token cannot carry
-// a big prompt. Measured on this host: prompts of 100k+ tokens ran at 2 bytes a
-// token or more, and the side requests Claude Code sends on a conversation's
-// key (no cache, at most ~26k tokens) stayed well under the resulting bound.
+// A request body with fewer bytes than this per `minTokens` token almost never
+// carries a big prompt. Estimated from this host's transcripts: 99% of prompts
+// of 100k-200k tokens ran at 2 bytes a token or more (system text and tool
+// definitions not counted); a densely packed PDF can be the exception. The side
+// requests Claude Code sends on a conversation's key (no cache) were at most
+// ~26k tokens; their body bytes were not recorded.
 // See docs/specs/2026-12-25-large-conversation-pin-size-memory.md.
 export const MIN_BODY_BYTES_PER_TOKEN = 1.5;
 
@@ -86,9 +88,11 @@ export function notePromptTokens(am, affinityKey, tokens, bodyBytes = null) {
  * unmeasured (config `largeConversationPin.warmup`)? Warm-up skips affinity so
  * one connection cannot starve the others of quota data, but every rollover of
  * any account's quota window restarts it, and a big conversation then rewrites
- * its whole prompt cache on another account. New and small conversations (and
- * the active probe) still do the measuring. The home's own usability is checked
- * by the callers, exactly as outside warm-up.
+ * its whole prompt cache on another account. Conversations with no or a small
+ * remembered size (and the active probe) still do the measuring. The size is
+ * the remembered one, so a side request on a big conversation's key keeps the
+ * home as well. The home's own usability is checked by the callers, exactly as
+ * outside warm-up.
  */
 export function keepsHomeInWarmup(am, affinityKey) {
   return am.pinLarge.mode === 'on' && am.pinLarge.warmup === true
