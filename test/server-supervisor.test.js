@@ -1668,10 +1668,75 @@ test('live account removal lowers the supervisor admission cap', { timeout: 1500
     const body = await rejected.json();
     assert.equal(rejected.status, 429);
     assert.equal(body.error?.message, 'Proxy supervisor queue is full');
+    assert.equal(body.error?.type, 'rate_limit_error');
+    assert.equal(rejected.headers.get('retry-after'), '5');
     assert.equal(upstreamHits, 1, 'the rejected request must not reach the worker or upstream');
   } finally {
     firstAbort.abort();
     await firstRequest;
+    await stopChild(child);
+    await close(upstream);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Claude Code gives up after three consecutive `overloaded_error` answers when
+// it authenticates with ANTHROPIC_AUTH_TOKEN, about two seconds at retry-after 1.
+// A full buffer budget usually clears within several seconds, so the supervisor
+// answers like the worker does for the same condition.
+test('a full supervisor buffer budget is refused as a retryable rate limit and recovers', { timeout: 15000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-buffer-full-'));
+  const configPath = join(dir, 'config.json');
+  const port = await unusedPort();
+  let upstreamHits = 0;
+  let releaseFirst;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  const upstream = http.createServer(async (req, res) => {
+    req.resume();
+    upstreamHits += 1;
+    if (upstreamHits === 1) await firstGate;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  const upstreamPort = await listen(upstream);
+  await writeFile(configPath, JSON.stringify({
+    proxy: { port, apiKey: 'tc-test' },
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    activeWarmup: false,
+    maxBufferedRequestBytes: 8192,
+    accounts: [{ name: 'only', type: 'apikey', apiKey: 'key-a' }],
+  }));
+  const child = spawn(process.execPath, [entry, 'server'], {
+    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  // Each body reserves twice its size: one fits the budget, two do not.
+  const send = () => fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'test-model', messages: [{ role: 'user', content: 'x'.repeat(3000) }] }),
+    signal: AbortSignal.timeout(8000),
+  });
+
+  try {
+    await waitUntil(() => status(port), 'proxy did not start');
+    const first = send();
+    await waitUntil(() => upstreamHits === 1, 'first request did not reach upstream');
+
+    const rejected = await send();
+    const body = await rejected.json();
+    assert.equal(rejected.status, 429);
+    assert.equal(body.error?.message, 'Proxy supervisor queue is full');
+    assert.equal(body.error?.type, 'rate_limit_error');
+    assert.equal(rejected.headers.get('retry-after'), '5');
+    assert.equal(upstreamHits, 1, 'the rejected request must not reach the worker or upstream');
+
+    releaseFirst();
+    assert.equal((await first).status, 200);
+    const retried = await send();
+    assert.equal(retried.status, 200, 'the same request must pass once the budget is released');
+  } finally {
+    releaseFirst();
     await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
