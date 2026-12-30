@@ -126,6 +126,13 @@ const LIFECYCLE_ID_ENV = 'TEAMCLAUDE_LIFECYCLE_ID';
 const DEPLOYMENT_DRAIN_PATH = '/teamclaude/deployment/drain';
 const LIFECYCLE_ID_HEADER = 'x-teamcodex-lifecycle-id';
 const DEFAULT_MAX_BUFFERED_REQUEST_BYTES = 256 * 1024 * 1024;
+// The refusal for a full supervisor (request count or buffer budget) matches the
+// one server.js gives for the same condition. `overloaded_error` is wrong here:
+// Claude Code stops after three of those in a row when it authenticates with
+// ANTHROPIC_AUTH_TOKEN, which is about two seconds, while a full budget usually
+// needs several seconds to clear. A rate limit is retried with backoff.
+const SUPERVISOR_FULL_ERROR_TYPE = 'rate_limit_error';
+const SUPERVISOR_FULL_RETRY_AFTER = '5';
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_MANAGED_CLAUDE_MODEL = 'claude-sonnet-5';
 function runtimeSourceHash(entryPath) {
@@ -634,8 +641,8 @@ async function superviseServerCommand() {
         req,
         res,
         429,
-        { 'content-type': 'application/json', 'retry-after': '1' },
-        { error: { type: 'overloaded_error', message: 'Proxy supervisor queue is full' } },
+        { 'content-type': 'application/json', 'retry-after': SUPERVISOR_FULL_RETRY_AFTER },
+        { error: { type: SUPERVISOR_FULL_ERROR_TYPE, message: 'Proxy supervisor queue is full' } },
       );
       return;
     }
@@ -753,7 +760,7 @@ async function superviseServerCommand() {
           req.pause();
           const err = new Error('Proxy supervisor queue is full');
           err.statusCode = 429;
-          err.errorType = 'overloaded_error';
+          err.errorType = SUPERVISOR_FULL_ERROR_TYPE;
           err.closeConnection = true;
           settle(reject, err);
           return;
@@ -941,7 +948,7 @@ async function superviseServerCommand() {
     } catch (err) {
       if (!res.headersSent && !res.destroyed) {
         const headers = { 'content-type': 'application/json' };
-        if (err.statusCode === 429) headers['retry-after'] = '1';
+        if (err.statusCode === 429) headers['retry-after'] = SUPERVISOR_FULL_RETRY_AFTER;
         if (err.closeConnection) {
           headers.connection = 'close';
           res.shouldKeepAlive = false;
