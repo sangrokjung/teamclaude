@@ -2371,6 +2371,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
             return;
           }
           if (reserveUntil == null) sessionReserveLogged = false;
+          // This request's size for the large-conversation pin: the byte length of
+          // a body that parsed as JSON, null (unknown) for anything else.
+          ctx.bodyBytes = requestModel.json ? body.length : null;
           requestModel.json = null; // don't hold the parsed body for the request's lifetime
 
           // Tie an abort signal to client disconnect so a request that's only
@@ -3309,6 +3312,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         ctx.model,
         ctx.preferredAccountUuid,
         creditScope(),
+        ctx.bodyBytes,
       );
       account = routed.account;
       if (account) {
@@ -5581,13 +5585,14 @@ function extractUsageFromBody(buffer, account, accountManager) {
 
 /**
  * Where an Anthropic inference response's prompt size goes: the request's
- * affinity key (large-conversation pin). null when nothing should record it.
+ * affinity key (large-conversation pin), together with the request body's
+ * size. null when nothing should record it.
  */
 function promptTokensSink(ctx, accountManager) {
   if (ctx.provider !== 'anthropic' || ctx.affinityKey == null
       || typeof accountManager.notePromptTokens !== 'function') return null;
   const key = ctx.affinityKey;
-  return tokens => accountManager.notePromptTokens(key, tokens);
+  return tokens => accountManager.notePromptTokens(key, tokens, ctx.bodyBytes);
 }
 
 // Seconds a client should wait before ANY account can serve again, derived from

@@ -4,39 +4,12 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import {
+  HOUR, PENDING, acquire, capHome, fleet, fleetOn, fleetWarming, listen, makeAccounts, measureAll, settledWithin,
+} from './helpers/pin-fixtures.js';
 
-const HOUR = 3600_000;
 // 셸에 남은 스위치가 설정 기반 시나리오를 덮지 않게 한다(각 테스트가 필요하면 직접 설정·복원).
 delete process.env.TEAMCLAUDE_PIN_LARGE;
-
-function makeAccounts(n) {
-  return Array.from({ length: n }, (_, i) => ({
-    name: `a${i}`, type: 'oauth', accessToken: `fixture-${randomUUID()}`, refreshToken: `fixture-${randomUUID()}`,
-    expiresAt: Date.now() + HOUR,
-  }));
-}
-
-function measureAll(am) {
-  const now = Date.now();
-  am.accounts.forEach((_, i) => am.updateQuota(i, {
-    'anthropic-ratelimit-unified-5h-utilization': '0.1',
-    'anthropic-ratelimit-unified-5h-reset': String(Math.floor((now + HOUR) / 1000)),
-  }));
-}
-
-// cap 1 per account, re-evaluation off, shadow on; returns { am, records }.
-function fleet(n, pin = {}) {
-  const am = new AccountManager(makeAccounts(n), 0.98, 0, 1);
-  measureAll(am);
-  am.pinLarge = { mode: 'shadow', minTokens: 100_000, maxWaitMs: 60_000, ...pin };
-  const records = [];
-  am.onPinShadow = r => records.push(r);
-  return { am, records };
-}
-
-function acquire(am, key, exclude = null) {
-  return am.acquireAccountRouted(exclude, 1000, null, key, 'm', null, exclude);
-}
 
 test('a big conversation spilled off its capped home is timed until the home frees a slot', async () => {
   const { am, records } = fleet(2);
@@ -207,10 +180,6 @@ test('mode off records nothing', async () => {
   assert.equal(records.length, 0);
 });
 
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
-
 test('server: SSE usage sizes the conversation and the spill is logged without raw ids', async () => {
   const sse = [
     'event: message_start',
@@ -279,7 +248,7 @@ test('server: a non-streamed response body also sizes the conversation', async (
   measureAll(am);
   const noted = [];
   const orig = am.notePromptTokens.bind(am);
-  am.notePromptTokens = (key, tokens) => { noted.push([key, tokens]); orig(key, tokens); };
+  am.notePromptTokens = (...args) => { noted.push(args); orig(...args); };
   const proxy = createProxyServer(am, {
     proxy: { apiKey: `fixture-${randomUUID()}` }, upstream: `http://127.0.0.1:${upstreamPort}`, activeWarmup: false,
   });
@@ -300,6 +269,7 @@ test('server: a non-streamed response body also sizes the conversation', async (
   assert.equal(noted.length, 1);
   assert.equal(noted[0][1], 120_007);
   assert.equal(typeof noted[0][0].sessionId, 'string', 'recorded against the session key');
+  assert.equal(noted[0][2], '{"model":"m"}'.length, 'with the request body size in bytes');
 });
 
 test('server: TEAMCLAUDE_PIN_LARGE=off disables the shadow', () => {
@@ -322,31 +292,6 @@ test('server: TEAMCLAUDE_PIN_LARGE=off disables the shadow', () => {
 });
 
 // ---- Stage 2: mode "on" (docs/specs/2026-12-11-large-conversation-pin-on.md) ----
-
-// cap 1 per account, mode on; returns { am, pins, shadows } (closed pin waits / shadow records).
-function fleetOn(n, pin = {}) {
-  const am = new AccountManager(makeAccounts(n), 0.98, 0, 1);
-  measureAll(am);
-  am.pinLarge = { mode: 'on', minTokens: 100_000, maxWaitMs: 60_000, ...pin };
-  const pins = [];
-  const shadows = [];
-  am.onPin = r => pins.push(r);
-  am.onPinShadow = r => shadows.push(r);
-  return { am, pins, shadows };
-}
-
-const PENDING = Symbol('pending');
-function settledWithin(promise, ms = 20) {
-  return Promise.race([promise, new Promise(r => setTimeout(() => r(PENDING), ms))]);
-}
-
-// Make account `idx` the key's home and fill its only slot.
-function capHome(am, key, idx = 0) {
-  const home = am.accounts[idx];
-  am._affinity.set(key, home);
-  home.inflight = home.maxConcurrent;
-  return home;
-}
 
 test('on: a big conversation waits for its capped home and takes it on release', async () => {
   const { am, pins, shadows } = fleetOn(2);
@@ -464,20 +409,6 @@ test('on: warm-up keeps affinity, and so the pin, off', async () => {
   assert.notEqual(got.account, am.accounts[0]);
   assert.equal(pins.length, 0);
 });
-
-// Accounts 0 and 1 measured, 2 not yet (a quota window just rolled over).
-function fleetWarming(pin = {}) {
-  const am = new AccountManager(makeAccounts(3), 0.98, 0, 1);
-  const now = Date.now();
-  for (const i of [0, 1]) am.updateQuota(i, {
-    'anthropic-ratelimit-unified-5h-utilization': '0.1',
-    'anthropic-ratelimit-unified-5h-reset': String(Math.floor((now + HOUR) / 1000)),
-  });
-  am.pinLarge = { mode: 'on', minTokens: 100_000, maxWaitMs: 60_000, warmup: true, ...pin };
-  const pins = [];
-  am.onPin = r => pins.push(r);
-  return { am, pins };
-}
 
 test('on+warmup: a big conversation keeps its free home while another account is measured', async () => {
   const { am } = fleetWarming();
@@ -658,7 +589,11 @@ function sseWithPrompt(cacheRead) {
 }
 
 // Proxy over 2 accounts (cap 1), mode on: learn the size → hold the home → third call.
-async function serverOnScenario(cacheRead) {
+// `bodyBytes` pads the request body: a prompt that big is never a few bytes long.
+async function serverOnScenario(cacheRead, bodyBytes = 0) {
+  const body = bodyBytes > 0
+    ? JSON.stringify({ model: 'm', stream: true, messages: [{ role: 'user', content: 'x'.repeat(bodyBytes) }] })
+    : '{"model":"m","stream":true}';
   const sse = sseWithPrompt(cacheRead);
   let hold = null;
   let seen = 0;
@@ -686,7 +621,7 @@ async function serverOnScenario(cacheRead) {
   const call = (extra = {}) => fetch(`http://127.0.0.1:${port}/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-claude-code-session-id': sessionId, ...extra },
-    body: '{"model":"m","stream":true}',
+    body,
   }).then(r => r.arrayBuffer());
   try {
     await call();
@@ -710,7 +645,7 @@ async function serverOnScenario(cacheRead) {
 }
 
 test('server on: a big conversation waits for its home and is routed via=pinned', async () => {
-  const { lines, sessionId, thirdWhileHeld, upstreamSeenWhileHeld } = await serverOnScenario(149_000);
+  const { lines, sessionId, thirdWhileHeld, upstreamSeenWhileHeld } = await serverOnScenario(149_000, 450_000);
   assert.equal(thirdWhileHeld, PENDING, 'the third call waits while the home is held');
   assert.equal(upstreamSeenWhileHeld, 2, 'nothing went to the other account');
   const pin = lines.filter(l => l.includes('[TeamClaude] Pin '));

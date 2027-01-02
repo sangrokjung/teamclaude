@@ -23,7 +23,7 @@ spill 7,798건 중 큰 대화(10만 토큰 이상) 6,760건(87%). 큰 대화가 
 - 연결 친화(affinity)가 이 요청에 적용된다(`_affinityApplies`: 객체 키, byok 범위 아님, 워밍업 대상 없음). `preferredAccountUuid`가 없다.
 - home이 등록돼 있고, 측정됐거나 API 키 계정이고, 이 요청 모델에 사용 가능(`_isAvailable`)하고, 회피 중이 아니고, 이번 요청 `exclude`에 없다.
 - home이 동시 한도에 닿아 있다(`!_hasCapacity(home)`).
-- 이 키의 직전 프롬프트 크기가 `minTokens` 이상이다.
+- 이 키의 직전 프롬프트 크기가 `minTokens` 이상이다. (2026-12-25 변경: 크기는 "기억한 크기"이고 본문이 작은 요청은 기다리지 않는다. [2026-12-25-large-conversation-pin-size-memory.md](2026-12-25-large-conversation-pin-size-memory.md))
 - 대기열이 가득 차지 않았다(`isQueueFull()`이 false). 가득 찼으면 기다리지 않고 지금처럼 넘긴다.
 
 home 전용 대기는 기존 대기열(`_waiters`)에 들어가는 대기자 하나다(대기열 깊이·서버 입장 상한·클라이언트 끊김 취소를 그대로 쓴다). 표시만 `pinHome`(계정 객체)으로 구분한다.

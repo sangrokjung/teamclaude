@@ -14,7 +14,7 @@ Intent: [docs/intents/2026-12-09-large-conversation-pin.md](../intents/2026-12-0
 
 ### S1. 대화 크기 기록
 
-- `AccountManager.notePromptTokens(affinityKey, tokens)`: 객체 키에 대해 직전 요청의 프롬프트 크기(`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`)를 `WeakMap`에 둔다(키가 사라지면 같이 사라짐). 0·음수·숫자 아님은 무시.
+- `AccountManager.notePromptTokens(affinityKey, tokens)`: 객체 키에 대해 직전 요청의 프롬프트 크기(`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`)를 `WeakMap`에 둔다(키가 사라지면 같이 사라짐). 0·음수·숫자 아님은 무시. (2026-12-25 변경: 본문이 작은 요청의 응답은 이 값을 내리지 못한다. [2026-12-25-large-conversation-pin-size-memory.md](2026-12-25-large-conversation-pin-size-memory.md))
 - `server.js`: Anthropic 추론 요청의 스트림 message_start와 비스트림 본문 usage에서 이 값을 `ctx.affinityKey`로 넘긴다. Codex 모드는 넘기지 않는다.
 
 ### S2. spill 기록 (shadow)

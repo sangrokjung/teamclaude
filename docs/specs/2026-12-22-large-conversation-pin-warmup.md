@@ -14,9 +14,9 @@ Intent: [docs/intents/2026-12-09-large-conversation-pin.md](../intents/2026-12-0
 ## 변경
 
 - 설정 `largeConversationPin.warmup`(기본 `false`, 글자 그대로 `true`일 때만 켜짐). 모드 `on`에서만 읽는다.
-- 켜면, 직전 프롬프트가 `minTokens` 이상인 대화는 다른 계정을 재는 중에도 친화를 적용한다. home에 자리가 있으면 home으로 가고(`via=home`), 동시 한도면 2단계와 같이 기다린다(`via=pinned`).
+- 켜면, 직전 프롬프트가 `minTokens` 이상인 대화는 다른 계정을 재는 중에도 친화를 적용한다(2026-12-25 변경: 크기는 "기억한 크기"다. [2026-12-25-large-conversation-pin-size-memory.md](2026-12-25-large-conversation-pin-size-memory.md)). home에 자리가 있으면 home으로 가고(`via=home`), 동시 한도면 2단계와 같이 기다린다(`via=pinned`).
 - home을 쓸 수 있는지 보는 조건(등록·측정됨·사용 가능·회피 아님·제외 아님)은 그대로다. home을 못 쓰면 종전대로 재는 중인 계정으로 간다(이때 `via`는 `bypass` 대신 `rehome`).
-- 작은 대화, 크기를 모르는 대화, 새 대화, `/byok` 요청은 종전 그대로다. 그래서 새 계정을 재는 일은 이들과 능동 측정(`activeWarmup`)이 계속 맡는다.
+- 작은 대화, 크기를 모르는 대화, 새 대화, `/byok` 요청은 종전 그대로다. 그래서 새 계정을 재는 일은 이들과 능동 측정(`activeWarmup`)이 계속 맡는다(2026-12-25 변경: "작은 대화"는 기억한 크기가 `minTokens` 미만인 대화다. 기억이 큰 대화의 곁다리 요청과 하한 아래로 줄어든 대화는 home을 지킨다).
 
 ## 하지 않는 것
 
@@ -27,7 +27,7 @@ Intent: [docs/intents/2026-12-09-large-conversation-pin.md](../intents/2026-12-0
 
 1. 켬 + 큰 대화 + home에 자리 있음 + 다른 계정이 미측정: home으로 간다. 미측정 계정의 측정 시도 수를 쓰지 않는다.
 2. 켬 + 큰 대화 + home 한도 + 다른 계정이 미측정: 기다렸다가 home에 붙는다.
-3. 작은·크기 모름·새 대화는 미측정 계정으로 간다.
+3. 작은·크기 모름·새 대화는 미측정 계정으로 간다(2026-12-25 변경: 작은 대화는 기억한 크기 기준이다).
 4. home이 비활성이면 미측정 계정으로 가고 기다리지 않는다.
 5. 끔(기본)·`shadow`·`off`에서는 종전과 같다(기존 테스트 `on: warm-up keeps affinity, and so the pin, off` 포함).
 
